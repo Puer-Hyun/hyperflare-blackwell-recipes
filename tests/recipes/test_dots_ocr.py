@@ -27,6 +27,7 @@ from hyperflare_recipes.recipes.dots_ocr import cute_kernels as ck
 from hyperflare_recipes.recipes.dots_ocr import frontend as dots_frontend
 from hyperflare_recipes.recipes.dots_ocr.bootstrap import (
     PreparationConfig,
+    _kv_pool_pages,
     _resolve_device_precision,
     _resolve_precision,
 )
@@ -352,6 +353,13 @@ def test_precision_scope_resolution_and_preparation_config(enabled, scope, expec
     with pytest.raises(ValueError, match="64-aligned"):
         PreparationConfig(parameters=replace(RECIPE.parameters, prefill_chunk=100))
 
+    # Ceiling division for 64-aligned prefill chunks avoids under-allocating KV pages on odd multiples of 64.
+    assert _kv_pool_pages(64, 4) == 1 + 8
+    assert _kv_pool_pages(128, 4) == 1 + 8
+    assert _kv_pool_pages(192, 4) == 2 + 8
+    assert _kv_pool_pages(320, 4) == 3 + 8
+    assert _kv_pool_pages(4096, 32) == 32 + 64
+
 
 def test_dots_ocr_frontend_assets_and_contract(tmp_path):
     _write_fake_snapshot(tmp_path)
@@ -476,6 +484,17 @@ def test_megakernel_scratch_layout_and_sm_residency_policy(monkeypatch):
     monkeypatch.setattr(mg, "get_active_sm_count", lambda _dev: 48)
     assert mg.supports_decode_megakernel(cuda0, 1, blocks_per_sm=0) is False
     assert mg.optimal_num_ctas(cuda0, 1, blocks_per_sm=0) == 0
+    # Unverified occupancy (None) or 1 CTA/SM must cap optimal_num_ctas to 1 * active_sms (never 2 * active_sms).
+    fake_compiled = SimpleNamespace()
+    monkeypatch.setattr(mg, "_compiled_blocks_per_sm", lambda _c: None)
+    assert mg.optimal_num_ctas(cuda0, 1) == 48
+    assert mg.optimal_num_ctas(cuda0, 1, compiled=fake_compiled) == 48
+    monkeypatch.setattr(mg, "_compiled_blocks_per_sm", lambda _c: 1)
+    assert mg.optimal_num_ctas(cuda0, 1, compiled=fake_compiled) == 48
+    monkeypatch.setattr(mg, "_compiled_blocks_per_sm", lambda _c: 2)
+    assert mg.optimal_num_ctas(cuda0, 1, compiled=fake_compiled) == 96
+    monkeypatch.setattr(mg, "_compiled_blocks_per_sm", lambda _c: 0)
+    assert mg.optimal_num_ctas(cuda0, 1, compiled=fake_compiled) == 0
     assert mg.supports_decode_megakernel(torch.device("cpu"), 1) is False
     assert mg.supports_decode_megakernel(cuda0, 0) is False
     assert mg.supports_decode_megakernel(cuda0, mg.MEGAKERNEL_MAX_BATCH + 1) is False

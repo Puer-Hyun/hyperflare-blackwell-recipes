@@ -288,7 +288,9 @@ def test_decode_megakernel_compiles_once_and_matches_across_clamped_grids(monkey
     monkeypatch.setattr(mg, "b12x_compile", counting_compile)
 
     active_sms = get_active_sm_count(device)
-    full_ctas = mg.optimal_num_ctas(device, 1)
+    compiled_mg, full_ctas = mg.get_compiled_megakernel(device, 1, kv_fp8, max_pos, page_table.stride(0))
+    assert full_ctas == mg.optimal_num_ctas(device, 1, compiled=compiled_mg)
+    assert full_ctas == active_sms * 2, f"expected verified 2 CTAs/SM on SM120, got {full_ctas} for {active_sms} SMs"
     half_ctas = max(mg.MEGAKERNEL_MIN_CTAS, active_sms)
     test_grids = []
     for g in (full_ctas, half_ctas, 32, mg.MEGAKERNEL_MIN_CTAS):

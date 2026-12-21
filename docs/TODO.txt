@@ -3,8 +3,8 @@
     projections, decode megakernel, and SM120 FP8 vision attention), CUDA Green
     Context partitioned SM serving (verifying runtime `clamp_largest_axis` down
     to `min_compute_sms=2`), and `--reuse-weights` core rebuilds. Single-GPU
-    SM120 export, `qualify/disposable_replay.py`, compiled-replay parity, and
-    live `flare run` serving are qualified.
+    SM120 export, `qualify/disposable_replay.py`, 5-graph compiled-vs-uncompiled
+    graph replay parity, and live `flare run` serving are qualified.
 
 [ ] Qualify `qwen35_08b` (`Qwen/Qwen3.5-0.8B`, text + vision) on SM120 and
     SM103 GPUs with full numerical parity checks (GB10 SM121 smoke export and

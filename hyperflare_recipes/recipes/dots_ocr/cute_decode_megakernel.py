@@ -1276,11 +1276,14 @@ def _compiled_cu_function(compiled: object) -> int:
         return int(direct)
     try:
         executable = getattr(compiled, "_executable", compiled)
-        jit_module = getattr(executable, "jit_module", None)
-        libraries = getattr(jit_module, "cuda_library", None) if jit_module is not None else None
-        if not libraries:
+        raw_lib = getattr(executable, "library", None)
+        if raw_lib is None:
+            jit_module = getattr(executable, "jit_module", None)
+            libraries = getattr(jit_module, "cuda_library", None) if jit_module is not None else None
+            raw_lib = libraries[0] if libraries else None
+        if raw_lib is None:
             return 0
-        lib = cuda.CUlibrary(int(libraries[0]))
+        lib = cuda.CUlibrary(int(raw_lib))
         err, count = cuda.cuLibraryGetKernelCount(lib)
         if err != cuda.CUresult.CUDA_SUCCESS or int(count) <= 0:
             return 0
@@ -1410,15 +1413,20 @@ def optimal_num_ctas(
     compiled: object | None = None,
     blocks_per_sm: int | None = None,
 ) -> int:
-    """Size cooperative grid from active SM count and resident CTA occupancy."""
+    """Size cooperative grid from active SM count and verified resident CTA occupancy."""
     sms = int(get_active_sm_count(device))
+    if sms <= 0:
+        return 0
     target_bps = 2 if int(batch_size) <= 8 else 1
     resolved_bps = blocks_per_sm
     if resolved_bps is None and compiled is not None:
         resolved_bps = _compiled_blocks_per_sm(compiled)
-    if resolved_bps is not None:
-        if int(resolved_bps) <= 0:
-            return 0
+    if resolved_bps is None:
+        # Cap to 1 CTA/SM unless occupancy confirms >= 2 resident cooperative CTAs/SM.
+        target_bps = 1
+    elif int(resolved_bps) <= 0:
+        return 0
+    else:
         target_bps = min(target_bps, int(resolved_bps))
     return sms * target_bps
 

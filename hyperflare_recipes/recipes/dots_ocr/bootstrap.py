@@ -74,6 +74,11 @@ def _default_parameters() -> DotsOCRParameters:
     return RECIPE.parameters
 
 
+def _kv_pool_pages(prefill_chunk_size: int, slots: int) -> int:
+    """Compute initial paged KV pool capacity using ceiling division for 64-aligned prefill chunks."""
+    return (prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
+
+
 def _resolve_precision(params: DotsOCRParameters) -> tuple[bool, bool, bool, bool, str]:
     """Map --online-mxfp8 + --online-mxfp8-scope to (llm_mxfp8, vit_mxfp8, head_mxfp8, fp8_vit_attn, kv_dtype)."""
     if not params.online_mxfp8.enabled:
@@ -206,7 +211,7 @@ def prepare(
     if snapshots < 1:
         raise ValueError("snapshot budget must hold a complete Dots.OCR continuation")
     state_rows = slots + snapshots
-    pages = config.prefill_chunk_size // PAGE_TOKENS + 2 * slots
+    pages = _kv_pool_pages(config.prefill_chunk_size, slots)
     total_mem = torch.cuda.mem_get_info(device)[1]
 
     with phase(progress, "Allocate state and KV pool"):

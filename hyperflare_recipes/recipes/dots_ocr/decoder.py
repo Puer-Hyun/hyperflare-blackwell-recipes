@@ -366,8 +366,13 @@ class PreparedDecoder:
 
     def __call__(self, metadata):
         lengths = torch.where(metadata.lengths > 0, (metadata.starts + metadata.lengths).int(), 0)
-        page = metadata.token_page_table.gather(1, (metadata.positions.clamp(min=0) // PAGE_TOKENS)[:, None]).squeeze(1)
-        slots = torch.where(metadata.positions >= 0, page.long() * PAGE_TOKENS + metadata.positions % PAGE_TOKENS, -1)
+        columns = (metadata.positions.clamp(min=0) // PAGE_TOKENS).clamp(max=metadata.token_page_table.shape[1] - 1)
+        page = metadata.token_page_table.gather(1, columns[:, None]).squeeze(1)
+        slots = torch.where(
+            (metadata.positions >= 0) & (page >= 0),
+            page.long() * PAGE_TOKENS + metadata.positions.remainder(PAGE_TOKENS),
+            -1,
+        )
 
         residual = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
         if self._use_megakernel:

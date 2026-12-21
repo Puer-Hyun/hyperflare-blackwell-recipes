@@ -312,10 +312,14 @@ class PreparedVision:
             q_buf = torch.empty((cap, 12, 128), dtype=torch.float8_e4m3fn, device=dev)
             k_buf = torch.empty((cap, 12, 128), dtype=torch.float8_e4m3fn, device=dev)
             v_buf = torch.empty((cap, 12, 128), dtype=torch.float8_e4m3fn, device=dev)
+            # Zero once before the 42-layer loop: ragged FP8 FMHA writes only live rows [0, count)
+            # and leaves padded tail rows [count, cap) zero across all layers.
+            attended_fp8 = torch.zeros((cap, 12, 128), dtype=torch.bfloat16, device=dev)
         else:
             q_buf = torch.empty((cap, 12, 128), dtype=torch.bfloat16, device=dev)
             k_buf = torch.empty((cap, 12, 128), dtype=torch.bfloat16, device=dev)
             v_buf = torch.empty((cap, 12, 128), dtype=torch.bfloat16, device=dev)
+            attended_fp8 = None
 
         mlp_out = None
         if self._fused_mxfp8:
@@ -329,8 +333,8 @@ class PreparedVision:
                 qkv = qkv_proj(residual, encoded_bases=(q_act, sr_act, sm_act))
                 if self._use_fp8_attn:
                     cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_buf, k_buf, v_buf)
-                    attended = torch.zeros((cap, 12, 128), dtype=torch.bfloat16, device=dev)
-                    cute_vision_sm120_fp8_attn(q_buf, k_buf, v_buf, self.cu, attended, cap)
+                    cute_vision_sm120_fp8_attn(q_buf, k_buf, v_buf, self.cu, attended_fp8, cap)
+                    attended = attended_fp8
                 else:
                     cute_vision_qkv_rope_split(qkv, cos, sin, q_buf, k_buf, v_buf)
                     attended = attn(q_buf, k_buf, v_buf, self.cu)
@@ -347,8 +351,8 @@ class PreparedVision:
                 qkv = qkv_proj(normalized)
                 if self._use_fp8_attn:
                     cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_buf, k_buf, v_buf)
-                    attended = torch.zeros((cap, 12, 128), dtype=torch.bfloat16, device=dev)
-                    cute_vision_sm120_fp8_attn(q_buf, k_buf, v_buf, self.cu, attended, cap)
+                    cute_vision_sm120_fp8_attn(q_buf, k_buf, v_buf, self.cu, attended_fp8, cap)
+                    attended = attended_fp8
                 else:
                     cute_vision_qkv_rope_split(qkv, cos, sin, q_buf, k_buf, v_buf)
                     attended = attn(q_buf, k_buf, v_buf, self.cu)
