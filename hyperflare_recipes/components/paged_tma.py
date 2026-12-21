@@ -43,7 +43,7 @@ class State:
         output.zero_()
         arguments = (query_fp8, key.permute(0, 2, 1, 3), value.permute(0, 2, 1, 3), output, None,
             Float32(math.log2(math.e) / math.sqrt(self.query.dim)), Float32(1), None,
-            lengths_i32, cu, pages, None, Int32(self.query.rows), True)
+            lengths_i32, cu, pages, None, Int32(self.query.rows), self.query.dim == 128)
         self.kernel(*arguments, *((output_gate, None) if output_gate is not None else (None,)))
 
 
@@ -55,7 +55,8 @@ def supports(q, key, value, pages, cu, output):
         and dim in (128, 256)
         and key.shape[3] == value.shape[3] == dim
         and key.dtype == value.dtype == torch.float8_e4m3fn
-        and key.shape[1] == value.shape[1] == 128 and pages.shape[0] >= 1
+        and key.shape[1] == value.shape[1] == 128
+        and (pages.shape[0] == 1 or (pages.shape[0] > 1 and q.dtype == torch.float8_e4m3fn))
         and pages.dtype == cu.dtype == torch.int32
         and all(t.is_contiguous() for t in (q, output, pages, cu))
         and all(t.stride()[1:] == (t.shape[2] * dim, dim, 1) for t in (key, value)))

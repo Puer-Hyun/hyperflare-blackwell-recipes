@@ -1290,7 +1290,12 @@ class PreparedBatch:
                 invalid = token_invalid & (offsets < nonneg_lengths[0])
                 valid = conj(valid, (pending < 0) & ~invalid.any())
             if self.validate_prefill is not None:
-                valid = conj(valid, self.validate_prefill(tokens, lengths))
+                mask = self.validate_prefill(tokens, lengths)
+                if self.rows > 1 and mask.shape != (self.rows,):
+                    raise ValueError(
+                        f"validate_prefill must return shape {(self.rows,)}, got {tuple(mask.shape)}"
+                    )
+                valid = conj(valid, mask)
         else:
             valid = conj(valid, (pending >= 0) & (pending < r.vocab_size))
         present = resident & (r.status[safe] == RUNNING)

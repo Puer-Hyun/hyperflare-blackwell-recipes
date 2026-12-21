@@ -17,11 +17,12 @@ import torch
 import torch.nn.functional as F
 
 from b12x.quantization import mxfp8
-from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import DeviceRequestState
+from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tuning import RecordedPreparationSession
 
-from hyperflare_recipes.components import paged_tma
+from hyperflare_recipes.components import paged_attention, paged_tma
 from hyperflare_recipes.recipes.paddleocr_vl import config
 from hyperflare_recipes.recipes.paddleocr_vl import cute_decode_megakernel as mg
 from hyperflare_recipes.recipes.paddleocr_vl.cute_kernels import (
@@ -49,7 +50,7 @@ def _require_sm120(device: torch.device) -> None:
         pytest.skip("PaddleOCR-VL SM120 CuTe-DSL tests require SM120 or SM121")
 
 
-def _make_stacked_weights(device: torch.device, *, is_mxfp8: bool, seed: int = 1234):
+def _make_stacked_weights(device: torch.device, *, seed: int = 1234):
     gen = torch.Generator(device=device).manual_seed(seed)
     nl = config.NUM_LAYERS
     norm1_all = (0.9 + 0.2 * torch.rand((nl, config.HIDDEN), device=device, dtype=torch.bfloat16, generator=gen))
@@ -67,58 +68,15 @@ def _make_stacked_weights(device: torch.device, *, is_mxfp8: bool, seed: int = 1
     wdown_bf16 = (torch.randn((nl, config.HIDDEN, config.INTER), device=device, generator=gen) * scale).to(
         torch.bfloat16
     )
-
-    if not is_mxfp8:
-        stacked = StackedLLMWeights(
-            is_mxfp8=False,
-            norm1_all=norm1_all,
-            norm2_all=norm2_all,
-            w_qkv_all=wqkv_bf16,
-            s_qkv_all=None,
-            w_o_all=wo_bf16,
-            s_o_all=None,
-            w_gu_all=wgu_bf16,
-            s_gu_all=None,
-            w_down_all=wdown_bf16,
-            s_down_all=None,
-        )
-        return stacked, (norm1_all, norm2_all, wqkv_bf16, wo_bf16, wgu_bf16, wdown_bf16)
-
-    def quant_stack(mat_all: torch.Tensor):
-        m, k = mat_all.shape[1], mat_all.shape[2]
-        v_sh, sr_sh, sm_sh = mxfp8.dense_rows_storage_shapes(m, k)
-        w_all = torch.empty((nl, *v_sh), dtype=torch.float8_e4m3fn, device=device)
-        sr_all = torch.empty((nl, *sr_sh), dtype=torch.uint8, device=device)
-        sm_all = torch.empty((nl, *sm_sh), dtype=torch.uint8, device=device)
-        dequant = torch.empty_like(mat_all)
-        for i in range(nl):
-            q = quantize_mxfp8_rows_torch(mat_all[i], retain_scale_rows=True)
-            w_all[i].copy_(q.values)
-            sr_all[i].copy_(q.scale_rows)
-            sm_all[i].copy_(mxfp8.dense_scale_storage(q.scale_mma))
-            # Reconstruct exact dequantized BF16 weight for the independent PyTorch reference.
-            scales_f32 = q.scale_rows.float().squeeze(0).repeat_interleave(32, dim=-1)
-            dequant[i].copy_((q.values.float() * scales_f32).to(torch.bfloat16))
-        return w_all.view(torch.uint8), sm_all, dequant
-
-    wqkv_u8, sqkv, wqkv_dq = quant_stack(wqkv_bf16)
-    wo_u8, so, wo_dq = quant_stack(wo_bf16)
-    wgu_u8, sgu, wgu_dq = quant_stack(wgu_bf16)
-    wd_u8, sd, wd_dq = quant_stack(wdown_bf16)
     stacked = StackedLLMWeights(
-        is_mxfp8=True,
         norm1_all=norm1_all,
         norm2_all=norm2_all,
-        w_qkv_all=wqkv_u8,
-        s_qkv_all=sqkv,
-        w_o_all=wo_u8,
-        s_o_all=so,
-        w_gu_all=wgu_u8,
-        s_gu_all=sgu,
-        w_down_all=wd_u8,
-        s_down_all=sd,
+        w_qkv_all=wqkv_bf16,
+        w_o_all=wo_bf16,
+        w_gu_all=wgu_bf16,
+        w_down_all=wdown_bf16,
     )
-    return stacked, (norm1_all, norm2_all, wqkv_dq, wo_dq, wgu_dq, wd_dq)
+    return stacked, (norm1_all, norm2_all, wqkv_bf16, wo_bf16, wgu_bf16, wdown_bf16)
 
 
 def _reference_18l_decode(
@@ -133,16 +91,12 @@ def _reference_18l_decode(
     ref_weights,
     k_caches: list[torch.Tensor],
     v_caches: list[torch.Tensor],
-    *,
-    tap_layers: tuple[int, ...] = (),
 ):
-    """Independent PyTorch reference matching PaddleOCR-VL 18-layer Ernie4_5 GQA math."""
+    """Independent PyTorch reference matching PaddleOCR-VL 18-layer BF16 Ernie4_5 GQA decode."""
     norm1_all, norm2_all, wqkv_all, wo_all, wgu_all, wd_all = ref_weights
     x = residual.clone()
     live_seqs = int(live_counts[1].item())
-    is_3d = rope_pos.ndim == 2 and rope_pos.shape[1] == 3
     kv_fp8 = k_caches[0].dtype == torch.float8_e4m3fn
-    tapped: list[torch.Tensor] = []
 
     def rmsnorm(t: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         tf = t.float()
@@ -156,18 +110,7 @@ def _reference_18l_decode(
         k = qkv[:, config.Q_OUT : config.Q_OUT + config.KV_OUT].view(-1, config.KV_HEADS, config.HEAD_DIM)
         v = qkv[:, config.Q_OUT + config.KV_OUT :].view(-1, config.KV_HEADS, config.HEAD_DIM)
 
-        # Apply NeoX 1D or contiguous 3D MRoPE [16, 24, 24].
-        if is_3d:
-            pos_cols = torch.cat(
-                [
-                    rope_pos[:, 0:1].expand(-1, 16),
-                    rope_pos[:, 1:2].expand(-1, 24),
-                    rope_pos[:, 2:3].expand(-1, 24),
-                ],
-                dim=-1,
-            ).clamp_min(0)
-        else:
-            pos_cols = rope_pos.clamp_min(0)[:, None].expand(-1, 64)
+        pos_cols = rope_pos.clamp_min(0)[:, None].expand(-1, 64)
         ang = pos_cols.float() * inv_freq[None, :]
         cos = torch.cos(ang).to(torch.bfloat16).float()
         sin = torch.sin(ang).to(torch.bfloat16).float()
@@ -221,16 +164,12 @@ def _reference_18l_decode(
         act = (F.silu(g.float()).to(torch.bfloat16).float() * u.float()).to(torch.bfloat16)
         down = F.linear(act, wd_all[layer])
         x = (x.float() + down.float()).to(torch.bfloat16)
-        if layer in tap_layers:
-            tapped.append(x.clone())
-    aux = torch.cat(tapped, dim=-1) if tapped else None
-    return x, aux
+    return x
 
 
-@pytest.mark.parametrize("is_mxfp8", [False, True], ids=["bf16", "mxfp8"])
 @pytest.mark.parametrize("kv_fp8", [False, True], ids=["bf16kv", "fp8kv"])
-@pytest.mark.parametrize("batch_size", [1, 4], ids=["b1", "b4"])
-def test_megakernel_single_compile_reduced_grid_parity(is_mxfp8: bool, kv_fp8: bool, batch_size: int):
+@pytest.mark.parametrize("batch_size", [1, 2, 4], ids=["b1", "b2", "b4"])
+def test_megakernel_single_compile_reduced_grid_parity(kv_fp8: bool, batch_size: int):
     """Compile once and verify numerical parity across full, half, 32-CTA, 2-CTA, and 1-CTA grids."""
     device = torch.device("cuda", 0)
     _require_sm120(device)
@@ -240,7 +179,7 @@ def test_megakernel_single_compile_reduced_grid_parity(is_mxfp8: bool, kv_fp8: b
     num_pages = 16
     pt_stride = 4
     inv_freq = build_inv_freq(500000.0, device)
-    stacked, ref_weights = _make_stacked_weights(device, is_mxfp8=is_mxfp8, seed=100 + batch_size + int(is_mxfp8))
+    stacked, ref_weights = _make_stacked_weights(device, seed=100 + batch_size)
 
     gen = torch.Generator(device=device).manual_seed(2026 + batch_size)
     kv_dtype = torch.float8_e4m3fn if kv_fp8 else torch.bfloat16
@@ -255,10 +194,10 @@ def test_megakernel_single_compile_reduced_grid_parity(is_mxfp8: bool, kv_fp8: b
     base_res = (torch.randn((batch_size, config.HIDDEN), device=device, generator=gen) * 0.5).to(torch.bfloat16)
 
     # Mix active and inactive rows when batch_size == 4 to exercise padded-slot handling too.
-    live_seqs = 3 if batch_size == 4 else 1
+    live_seqs = 3 if batch_size == 4 else batch_size
     seq_lens = [195, 77, 130, 0][:batch_size]
     lengths = torch.tensor(seq_lens, dtype=torch.int32, device=device)
-    qsl = torch.tensor([0, 1, 2, 3, 3][: batch_size + 1], dtype=torch.int32, device=device)
+    qsl = torch.tensor([min(i, live_seqs) for i in range(batch_size + 1)], dtype=torch.int32, device=device)
     live_counts = torch.tensor([live_seqs, live_seqs], dtype=torch.int32, device=device)
     page_table = torch.zeros((num_seqs, pt_stride), dtype=torch.int32, device=device)
     for s in range(live_seqs):
@@ -275,52 +214,48 @@ def test_megakernel_single_compile_reduced_grid_parity(is_mxfp8: bool, kv_fp8: b
             slots_list.append(-1)
     slots = torch.tensor(slots_list, dtype=torch.int64, device=device)
 
-    # Independent PyTorch reference.
     ref_k = [t.clone() for t in base_k]
     ref_v = [t.clone() for t in base_v]
-    ref_out, _ = _reference_18l_decode(
+    ref_out = _reference_18l_decode(
         base_res, rope_pos, slots, page_table, lengths, qsl, live_counts, inv_freq, ref_weights, ref_k, ref_v
     )
 
     full_ctas = mg.optimal_num_ctas(device, batch_size)
     scratch_bytes = mg.megakernel_scratch_layout(batch_size, full_ctas)["total_bytes"]
     # Compile ONCE and verify zero additional compilations across all grid sizes.
-    compiled = mg.get_compiled_megakernel(
-        device, batch_size, num_seqs, is_mxfp8, kv_fp8, pt_stride, is_3d_rope=False, has_taps=False
-    )
+    compiled = mg.get_compiled_megakernel(device, batch_size, num_seqs, kv_fp8, pt_stride)
     cache_size_after_first = len(mg._CACHE)
     resolved_full = mg.resolve_launch_grid_x(compiled, device, batch_size)
     test_grids = sorted({resolved_full, max(2, resolved_full // 2), min(32, resolved_full), 2, 1}, reverse=True)
 
-    # Reuse one persistent scratch buffer across varying grid_x calls (verifying 3-slot ring barrier continuity).
-    persistent_scratch = torch.zeros(scratch_bytes, dtype=torch.uint8, device=device)
+    # Dedicated persistent barrier + disposable scratch poisoned with 0xFF (NaN) before each launch.
+    barrier = torch.zeros(mg.MEGAKERNEL_BARRIER_BYTES, dtype=torch.uint8, device=device)
+    disposable_scratch = torch.empty(scratch_bytes, dtype=torch.uint8, device=device)
     full_out = None
     full_k = None
     full_v = None
 
     for gx in test_grids:
+        disposable_scratch.fill_(0xFF)
         res = base_res.clone()
         kc = [t.clone() for t in base_k]
         vc = [t.clone() for t in base_v]
         mg.cute_decode_megakernel_18l(
             res, rope_pos, slots, page_table, lengths, qsl, live_counts, inv_freq,
-            stacked, persistent_scratch, kc, vc, grid_x=gx,
+            stacked, disposable_scratch, barrier, kc, vc, grid_x=gx,
         )
         torch.cuda.synchronize(device)
         assert len(mg._CACHE) == cache_size_after_first, f"unexpected recompilation for grid_x={gx}"
 
-        # Parity against independent 18-layer PyTorch reference (active rows).
         max_ref_err = (res[:live_seqs].float() - ref_out[:live_seqs].float()).abs().max().item()
         assert torch.isfinite(res).all()
         assert max_ref_err < 0.12, f"grid_x={gx} max_ref_err={max_ref_err}"
 
-        # Cross-grid parity against full-grid output on the same compiled kernel.
         if full_out is None:
             full_out = res.clone()
             full_k = [t.clone() for t in kc]
             full_v = [t.clone() for t in vc]
         else:
-            # Split-K FP32 atomic add order across 18 layers can shift by ~1-2 BF16 ULPs across grids.
             max_grid_err = (res.float() - full_out.float()).abs().max().item()
             assert max_grid_err <= 3.5e-2, f"grid_x={gx} vs full={resolved_full} max_grid_err={max_grid_err}"
             for li in range(config.NUM_LAYERS):
@@ -328,7 +263,73 @@ def test_megakernel_single_compile_reduced_grid_parity(is_mxfp8: bool, kv_fp8: b
                 assert (vc[li].float() - full_v[li].float()).abs().max().item() <= 3.5e-2
 
 
-def test_megakernel_cuda_graph_capture_cooperative_policy_and_3d_taps():
+def test_megakernel_shared_scratch_cross_batch_transitions_and_sentinel_poison():
+    """Verify alternating b=4 -> b=2 -> b=1 -> b=4 -> b=1 on one shared scratch buffer never aliases or corrupts."""
+    device = torch.device("cuda", 0)
+    _require_sm120(device)
+    torch.cuda.set_device(device)
+
+    num_pages = 16
+    pt_stride = 4
+    inv_freq = build_inv_freq(500000.0, device)
+    stacked, ref_weights = _make_stacked_weights(device, seed=404)
+    gen = torch.Generator(device=device).manual_seed(505)
+    base_k = [
+        (torch.randn((num_pages, config.PAGE_TOKENS, config.KV_HEADS, config.HEAD_DIM), device=device, generator=gen) * 0.25).to(torch.bfloat16)
+        for _ in range(config.NUM_LAYERS)
+    ]
+    base_v = [
+        (torch.randn((num_pages, config.PAGE_TOKENS, config.KV_HEADS, config.HEAD_DIM), device=device, generator=gen) * 0.25).to(torch.bfloat16)
+        for _ in range(config.NUM_LAYERS)
+    ]
+
+    max_bytes = max(
+        mg.megakernel_scratch_layout(b, mg.optimal_num_ctas(device, b))["total_bytes"]
+        for b in range(1, mg.MEGAKERNEL_MAX_BATCH + 1)
+    )
+    # One shared disposable scratch and one persistent barrier reused across all batch sizes without clearing.
+    shared_scratch = torch.full((max_bytes,), 0xA5, dtype=torch.uint8, device=device)
+    persistent_barrier = torch.zeros(mg.MEGAKERNEL_BARRIER_BYTES, dtype=torch.uint8, device=device)
+
+    for step_idx, (batch_size, poison_byte) in enumerate([(4, None), (2, None), (1, None), (4, 0x5A), (1, 0xFF), (2, None)]):
+        if poison_byte is not None:
+            shared_scratch.fill_(poison_byte)
+        step_gen = torch.Generator(device=device).manual_seed(9000 + step_idx)
+        res = (torch.randn((batch_size, config.HIDDEN), device=device, generator=step_gen) * 0.5).to(torch.bfloat16)
+        seq_lens = [190, 95, 140, 64][:batch_size]
+        lengths = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+        qsl = torch.arange(batch_size + 1, dtype=torch.int32, device=device)
+        live_counts = torch.tensor([batch_size, batch_size], dtype=torch.int32, device=device)
+        page_table = torch.zeros((batch_size, pt_stride), dtype=torch.int32, device=device)
+        for s in range(batch_size):
+            for p in range(pt_stride):
+                page_table[s, p] = (s * pt_stride + p) % num_pages
+        rope_pos = torch.tensor([sl - 1 for sl in seq_lens], dtype=torch.int64, device=device)
+        slots = torch.tensor(
+            [int(page_table[s, (seq_lens[s] - 1) // config.PAGE_TOKENS].item()) * config.PAGE_TOKENS + ((seq_lens[s] - 1) % config.PAGE_TOKENS) for s in range(batch_size)],
+            dtype=torch.int64,
+            device=device,
+        )
+
+        ref_k = [t.clone() for t in base_k]
+        ref_v = [t.clone() for t in base_v]
+        ref_out = _reference_18l_decode(
+            res, rope_pos, slots, page_table, lengths, qsl, live_counts, inv_freq, ref_weights, ref_k, ref_v
+        )
+
+        kc = [t.clone() for t in base_k]
+        vc = [t.clone() for t in base_v]
+        mg.cute_decode_megakernel_18l(
+            res, rope_pos, slots, page_table, lengths, qsl, live_counts, inv_freq,
+            stacked, shared_scratch, persistent_barrier, kc, vc,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(res).all(), f"step={step_idx} b={batch_size} produced non-finite output"
+        max_err = (res.float() - ref_out.float()).abs().max().item()
+        assert max_err < 0.12, f"step={step_idx} b={batch_size} poison={poison_byte} max_err={max_err}"
+
+
+def test_megakernel_cuda_graph_capture_cooperative_policy():
     """Verify CUDA graph capture emits CU_LAUNCH_ATTRIBUTE_COOPERATIVE=1, clamp_largest_axis, and min_compute_sms=1."""
     device = torch.device("cuda", 0)
     _require_sm120(device)
@@ -338,9 +339,9 @@ def test_megakernel_cuda_graph_capture_cooperative_policy_and_3d_taps():
     from ignition.runtime_patches.static_triton import track_capture_cooperative_policies
 
     batch_size = 4
-    num_pages = 8
+    num_pages = 16
     inv_freq = build_inv_freq(500000.0, device)
-    stacked, ref_weights = _make_stacked_weights(device, is_mxfp8=False, seed=777)
+    stacked, ref_weights = _make_stacked_weights(device, seed=777)
 
     gen = torch.Generator(device=device).manual_seed(888)
     base_k = [
@@ -352,43 +353,43 @@ def test_megakernel_cuda_graph_capture_cooperative_policy_and_3d_taps():
         for _ in range(config.NUM_LAYERS)
     ]
     base_res = (torch.randn((batch_size, config.HIDDEN), device=device, generator=gen) * 0.4).to(torch.bfloat16)
-    # 3D contiguous MRoPE positions + causal multi-token verify (1 sequence of width 4) + inline taps.
-    rope_pos = torch.tensor([[128, 128, 128], [129, 129, 129], [130, 130, 130], [131, 131, 131]], dtype=torch.int64, device=device)
-    page_table = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
-    lengths = torch.tensor([132], dtype=torch.int32, device=device)
-    qsl = torch.tensor([0, 4], dtype=torch.int32, device=device)
-    live_counts = torch.tensor([4, 1], dtype=torch.int32, device=device)
-    slots = torch.tensor([128, 129, 130, 131], dtype=torch.int64, device=device)
+    seq_lens = [132, 65, 97, 41]
+    rope_pos = torch.tensor([sl - 1 for sl in seq_lens], dtype=torch.int64, device=device)
+    page_table = torch.arange(num_pages, dtype=torch.int32, device=device).view(batch_size, 4)
+    lengths = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    qsl = torch.arange(batch_size + 1, dtype=torch.int32, device=device)
+    live_counts = torch.tensor([batch_size, batch_size], dtype=torch.int32, device=device)
+    slots = torch.tensor(
+        [int(page_table[s, (seq_lens[s] - 1) // config.PAGE_TOKENS].item()) * config.PAGE_TOKENS + ((seq_lens[s] - 1) % config.PAGE_TOKENS) for s in range(batch_size)],
+        dtype=torch.int64,
+        device=device,
+    )
 
     full_ctas = mg.optimal_num_ctas(device, batch_size)
     scratch = torch.zeros(mg.megakernel_scratch_layout(batch_size, full_ctas)["total_bytes"], dtype=torch.uint8, device=device)
-    aux = torch.zeros((batch_size, 4 * config.HIDDEN), dtype=torch.bfloat16, device=device)
+    barrier = torch.zeros(mg.MEGAKERNEL_BARRIER_BYTES, dtype=torch.uint8, device=device)
 
-    # Reference check for multi-token causal verify with 3D MRoPE + inline taps at layers (3, 8, 13, 16).
     ref_k = [t.clone() for t in base_k]
     ref_v = [t.clone() for t in base_v]
-    ref_out, ref_aux = _reference_18l_decode(
+    ref_out = _reference_18l_decode(
         base_res, rope_pos, slots, page_table, lengths, qsl, live_counts, inv_freq, ref_weights, ref_k, ref_v,
-        tap_layers=(3, 8, 13, 16),
     )
 
     res = base_res.clone()
     kc = [t.clone() for t in base_k]
     vc = [t.clone() for t in base_v]
-    # Warmup once, then capture into CUDA graph and inspect CUgraph node attributes.
     mg.cute_decode_megakernel_18l(
-        res, rope_pos, slots, page_table, lengths, qsl, live_counts, inv_freq, stacked, scratch, kc, vc, auxiliary=aux
+        res, rope_pos, slots, page_table, lengths, qsl, live_counts, inv_freq, stacked, scratch, barrier, kc, vc
     )
     torch.cuda.synchronize(device)
     assert (res.float() - ref_out.float()).abs().max().item() < 0.12
-    assert (aux.float() - ref_aux.float()).abs().max().item() < 0.12
 
     graph = torch.cuda.CUDAGraph(keep_graph=True)
     with track_capture_min_compute_sms() as sm_tr, track_capture_cooperative_policies() as pol_tr:
         with torch.cuda.graph(graph):
             mg.cute_decode_megakernel_18l(
                 res, rope_pos, slots, page_table, lengths, qsl, live_counts, inv_freq,
-                stacked, scratch, kc, vc, auxiliary=aux,
+                stacked, scratch, barrier, kc, vc,
             )
     torch.cuda.synchronize(device)
     assert sm_tr["min_compute_sms"] == 1
@@ -415,18 +416,17 @@ def test_megakernel_cuda_graph_capture_cooperative_policy_and_3d_taps():
     )
     graph.reset()
 
-    # Also verify reduced-grid (2 CTAs) parity with 3D MRoPE + inline taps on that exact compiled specialization.
+    # Also verify reduced-grid (2 CTAs) parity with poisoned scratch on the same compiled specialization.
+    scratch.fill_(0xFF)
     res_low = base_res.clone()
-    aux_low = torch.zeros_like(aux)
     kc_low = [t.clone() for t in base_k]
     vc_low = [t.clone() for t in base_v]
     mg.cute_decode_megakernel_18l(
         res_low, rope_pos, slots, page_table, lengths, qsl, live_counts, inv_freq,
-        stacked, scratch, kc_low, vc_low, auxiliary=aux_low, grid_x=2,
+        stacked, scratch, barrier, kc_low, vc_low, grid_x=2,
     )
     torch.cuda.synchronize(device)
     assert (res_low.float() - ref_out.float()).abs().max().item() < 0.12
-    assert (aux_low.float() - ref_aux.float()).abs().max().item() < 0.12
 
 
 @pytest.mark.parametrize(
@@ -505,6 +505,84 @@ def test_paged_tma_dim128_256_and_packed_prefill_parity(dim: int, batch_rows: in
                     atol=0.03,
                     rtol=0.06,
                 )
+
+
+def test_prepared_paged_attention_packed_fp8_inactive_rows_and_bf16_guard():
+    """Verify PreparedPagedAttention selects PreparedTma for packed FP8 dim=128 with zero-length rows and rejects BF16 multi-row."""
+    device = torch.device("cuda", 0)
+    _require_sm120(device)
+    torch.cuda.set_device(device)
+
+    rows, batch_rows, heads, kv_heads, dim, page = 256, 4, 16, 2, 128, 128
+    pages = 8
+    gen = torch.Generator(device=device).manual_seed(1414)
+    query = (torch.randn((rows, heads, dim), device=device, dtype=torch.bfloat16, generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    key = (torch.randn((pages, page, kv_heads, dim), device=device, dtype=torch.bfloat16, generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    value = (torch.randn((pages, page, kv_heads, dim), device=device, dtype=torch.bfloat16, generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    table = torch.arange(pages, device=device, dtype=torch.int32).view(batch_rows, 2)
+    # Heterogeneous packed lengths including inactive zero-length rows (q_len == 0).
+    seq_lens = [64, 0, 96, 0]
+    lengths = torch.tensor(seq_lens, device=device, dtype=torch.int32)
+    cu = torch.tensor([0, 64, 64, 160, 160], device=device, dtype=torch.int32)
+    out = torch.full((rows, heads, dim), float("nan"), device=device, dtype=torch.bfloat16)
+
+    with RecordedPreparationSession(
+        device=device,
+        autotune_effort="off",
+        checkpoint="test",
+        workload_schema="paddleocr-vl-test",
+        numerical_policy="default",
+    ) as session:
+        arena = ScratchArena(device)
+        session.register_scratch(arena)
+        attn = paged_attention.PreparedPagedAttention(
+            query, key, value, table, lengths, cu, out,
+            mode="prefill", width=1, session=session, workspace=arena, name="packed_fp8_d128",
+        )
+        assert isinstance(attn.tma, paged_tma.PreparedTma)
+        session.tune(show_progress=False)
+        arena.release_preparation()
+        attn()
+        torch.cuda.synchronize(device)
+
+    assert torch.isfinite(out[:160]).all()
+    scale = dim ** -0.5
+    group = heads // kv_heads
+    for seq, q_len in enumerate(seq_lens):
+        if q_len == 0:
+            continue
+        start = int(cu[seq].item())
+        p0 = int(table[seq, 0].item())
+        k_seq = key[p0].float()
+        v_seq = value[p0].float()
+        q_seq = query[start : start + q_len].float()
+        for tok in (0, q_len // 2, q_len - 1):
+            for kh in range(kv_heads):
+                qh = q_seq[tok, kh * group : (kh + 1) * group]
+                scores = (qh @ k_seq[: tok + 1, kh, :].T) * scale
+                expected = scores.softmax(-1) @ v_seq[: tok + 1, kh, :]
+                torch.testing.assert_close(
+                    out[start + tok, kh * group : (kh + 1) * group].float(),
+                    expected,
+                    atol=0.03,
+                    rtol=0.06,
+                )
+
+    # Guard: multi-row BF16-query callers (qwen38_dense packed/mixed) must NOT be routed to TMA.
+    for guard_dim in (128, 256):
+        q_bf16 = torch.empty((rows, heads, guard_dim), device=device, dtype=torch.bfloat16)
+        k_fp8 = torch.empty((pages, page, kv_heads, guard_dim), device=device, dtype=torch.float8_e4m3fn)
+        v_fp8 = torch.empty((pages, page, kv_heads, guard_dim), device=device, dtype=torch.float8_e4m3fn)
+        out_g = torch.empty((rows, heads, guard_dim), device=device, dtype=torch.bfloat16)
+        assert paged_tma.supports(q_bf16, k_fp8, v_fp8, table, cu, out_g) is False
+        # Single-row BF16-query remains supported (preserving qwen38_dense single-request TMA).
+        assert paged_tma.supports(q_bf16, k_fp8, v_fp8, table[:1], cu[:2], out_g) is True
 
 
 def test_cute_llm_qkv_mrope_and_rmsnorm_mxfp8_parity():

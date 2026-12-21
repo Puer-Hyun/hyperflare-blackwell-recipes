@@ -50,6 +50,7 @@ from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import release_unused
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
@@ -68,6 +69,7 @@ from .config import (
 from .contract import prepare as prepare_contract
 from .cute_decode_megakernel import (
     DEFAULT_DOWN_SPLIT_K,
+    MEGAKERNEL_BARRIER_BYTES,
     MEGAKERNEL_SERVE_MAX_BATCH,
     get_compiled_megakernel,
     megakernel_scratch_layout,
@@ -465,6 +467,7 @@ def prepare(
     modes = serving_modes(config.mtp, config.mtp_only)
 
     shared_megakernel_scratch = None
+    megakernel_barrier = None
     megakernel_scratches: dict[int, torch.Tensor] = {}
     if not llm_mxfp8 and weights.stacked_llm is not None and (False in modes):
         max_mg_bytes = max(
@@ -472,13 +475,15 @@ def prepare(
             for p in range(1, MEGAKERNEL_SERVE_MAX_BATCH + 1)
         )
         shared_megakernel_scratch = torch.zeros(max_mg_bytes, dtype=torch.uint8, device=device)
+        # Persistent 256-byte cooperative ring-barrier state kept outside export_zero_ranges.
+        megakernel_barrier = persistent_zeros((MEGAKERNEL_BARRIER_BYTES,), dtype=torch.uint8, device=device)
         for b in range(1, MEGAKERNEL_SERVE_MAX_BATCH + 1):
             megakernel_scratches[b] = shared_megakernel_scratch
         for b in batches:
             if 1 <= b <= MEGAKERNEL_SERVE_MAX_BATCH:
                 get_compiled_megakernel(
-                    device, b, b, False, kv_fp8_flag, blocks,
-                    is_3d_rope=False, has_taps=False, down_split_k=DEFAULT_DOWN_SPLIT_K,
+                    device, b, b, kv_fp8_flag, blocks,
+                    down_split_k=DEFAULT_DOWN_SPLIT_K,
                 )
 
     speculation = None
@@ -649,6 +654,7 @@ def prepare(
                         vision_state=None,
                         sample=True,
                         megakernel_scratch=megakernel_scratches.get(capacity),
+                        megakernel_barrier=megakernel_barrier,
                     )
                     batch = prepare_batch(inputs, requests, m, mode="decode", shard=weights.shard, pool=pool)
                     forward = PreparedGeneration(
@@ -773,6 +779,8 @@ def prepare(
             vision_inputs.vision_cu_seqlens.zero_()
         for scr in megakernel_scratches.values():
             scr.zero_()
+        if megakernel_barrier is not None:
+            megakernel_barrier.zero_()
         pool.clear_for_preparation()
 
     vision_names = tuple(f"vision{c}" for c in reversed(patches) if f"vision{c}" in forwards)
@@ -806,6 +814,8 @@ def prepare(
         ),
     )
     session.freeze()
+    if megakernel_barrier is not None:
+        megakernel_barrier.zero_()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
     release_unused()
@@ -930,6 +940,7 @@ def prepare(
             vision_prefill,
             vision_state,
             tuple(megakernel_scratches.values()),
+            megakernel_barrier,
             tuple(vision_owners),
         ),
     )

@@ -18,7 +18,6 @@ from ignition.parameters import (
     ParameterGroup,
     ParameterScope,
     RecipeParameters,
-    SpeculationParameters,
     VisionParameters,
     param,
 )
@@ -95,6 +94,8 @@ class PaddleOCRVLOptions(ParameterGroup):
         super().validate(context)
         if self.no_draft and self.draft_checkpoint is not None:
             raise UsageError("--no-draft cannot be combined with --draft-checkpoint")
+        if self.draft_checkpoint is not None and context.root.speculation is None:
+            raise UsageError("--draft-checkpoint requires enabled DFlash2 speculation")
 
 
 @dataclass(frozen=True)
@@ -124,6 +125,17 @@ class PaddleOCRVLParameters(RecipeParameters):
     )
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters(enabled=True)
     ocr_options: PaddleOCRVLOptions = PaddleOCRVLOptions()
+
+    def validate(self, context: ParameterContext) -> None:
+        if (
+            self.speculation is not None
+            and context.checkpoint is not None
+            and context.checkpoint.draft_bytes <= 0
+        ):
+            raise UsageError(
+                f"{context.alias}: DFlash2 speculation is not supported on {context.checkpoint.alias}"
+            )
+        super().validate(context)
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
@@ -231,9 +243,9 @@ RECIPE = Recipe(
             repository="PaddlePaddle/PaddleOCR-VL-1.8",
             revision="7ce6ff8e4aac449e61f6086641912161b09216ae",
             architecture="PaddleOCRVLForConditionalGeneration",
-            stored_bytes=1_920_000_000,
-            device_bytes=1_950_000_000,
-            draft_bytes=180_000_000,
+            stored_bytes=1_917_255_968,
+            device_bytes=1_917_255_968,
+            draft_bytes=0,
             expansion_bytes=1 << 30,
         ),
     ),
@@ -243,29 +255,22 @@ RECIPE = Recipe(
         max_concurrency=64,
         max_concurrency_limit=64,
         prefill_chunk=8192,
-        speculation=SpeculationParameters(
-            draft_tokens=7,
-            max_draft_tokens=15,
-            token_capacity=512,
-            packed_verification=True,
-            graph_budget=72,
-            method="dflash2",
-            supported_methods=("dflash2",),
-        ),
+        speculation=None,
         vision=VisionParameters(separable_encoder=True),
     ),
     verification_rows=0,
     benchmark_world_sizes=(1,),
+    speculation_study=False,
     max_images=4,
     image_bytes=32 << 20,
     ranks=MappingProxyType({
         1: RankCosts(
-            STATE_ROW_BYTES_MTP_TEXT,
+            STATE_ROW_BYTES_PLAIN_TEXT,
             KV_PAGE_BYTES_BF16,
             2 << 30,
             vision_bytes=VISION_BYTES,
             vision_slot_bytes=VISION_SLOT_BYTES,
-            image_state_row_bytes=STATE_ROW_BYTES_MTP_IMAGE,
+            image_state_row_bytes=STATE_ROW_BYTES_PLAIN_IMAGE,
         )
     }),
     plain_ranks=MappingProxyType({

@@ -2,21 +2,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Persistent SM120 CuTe-DSL 18-Layer Cooperative Decode Megakernel for PaddleOCR-VL.
+"""Persistent SM120 CuTe-DSL 18-Layer Cooperative BF16 Decode Megakernel for PaddleOCR-VL.
 
 Single-launch cooperative SM120 megakernel executing all 18 Ernie4_5 GQA layers in one launch:
-  - Serving dispatches plain BF16 single-GPU decode at `B in {1, 2, 4}` (`MEGAKERNEL_SERVE_MAX_BATCH = 4`);
-    the kernel also supports `P = 1..8` (`MEGAKERNEL_MAX_BATCH = 8`) and MXFP8 stacked weights in direct tests.
+  - Dispatched for plain BF16 single-GPU decode at `B in {1, 2, 4}` (`MEGAKERNEL_MAX_BATCH = 4`).
   - Supports both BF16 KV (`kv_fp8=False`) and FP8 E4M3 KV (`kv_fp8=True`).
   - Uses `query_start_loc` and `live_counts` to guard inactive rows and padded slots.
+  - Zeroes Layer 0 `o_fp32` and `down_fp32` accumulators at kernel entry before the first grid
+    barrier so one shared disposable scratch buffer serves `B in {1, 2, 4}` without cross-batch
+    aliasing or stale sentinel reads.
+  - Keeps the 256-byte 3-slot cooperative ring barrier in a separate persistent tensor outside
+    `export_zero_ranges`.
   - Clamp-safe cooperative grid (`COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS`,
     `min_compute_sms=1`): reads the runtime CTA count via `cute.arch.grid_dim()[0]` for every
     3-slot ring barrier and grid-stride stage loop so one compiled specialization runs cleanly at
     any grid size `gdim >= 1` across smaller-SM SKUs and CUDA Green Context partitions without
     pinning graphs to the export GPU's SM count.
   - Stage pipeline (`block = (128, 1, 1)` = 4 warps):
+      * Entry:     Zero Layer 0 `o_fp32` and `down_fp32` across active CTAs.
       * Stage 1+2: In-SMEM RMSNorm(1024) + RoPE-paired `W_qkv [2560, 1024]` (160 tiles) + fused
-                   NeoX 1D/3D MRoPE + direct paged KV scatter.
+                   NeoX 1D RoPE + direct paged KV scatter.
       * Stage 3:   Dynamic Split-KV Paged GQA 8:1 (`D=128`, 2 Q-heads per warp in registers so all
                    8 Q-heads share one 16-token K/V SMEM load), 4-token unrolled softmax.
       * Stage 4:   `W_o [1024, 2048]` (`o_split_k=4`, 256 tiles).
@@ -46,9 +51,7 @@ from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.memory import (
     ld_global_cg_f32,
     ld_global_cg_v4_u32,
-    ld_global_nc_evict_v8_u32,
     ld_global_nc_f32,
-    ld_global_nc_u8,
     ld_global_nc_v4_u32,
     ld_global_u32,
     ld_global_v4_f32,
@@ -63,11 +66,6 @@ from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.sync import spin_wait_global_ge_i32, st_global_release_i32
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
-from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
-    _e4m3x4_scaled_to_bf16x2x2_sm120,
-    _f8_128x4_offset,
-    _ue8m0_to_bf16x2_sm120,
-)
 from b12x.quantization.mxfp8._fused_act_mxfp8 import (
     _pack_f32x2_to_bf16x2_exact,
     _shfl_xor_f32,
@@ -90,24 +88,17 @@ RMS_EPS = 1e-5
 ATTN_SCALE = 1.0 / math.sqrt(HEAD_DIM)
 LOG2E = 1.4426950408889634
 
-# Exact per-layer byte strides (all dims exact multiples of 128)
+# Exact per-layer BF16 byte strides (all dims exact multiples of 128)
 NORM_LAYER_BYTES = HIDDEN * 2
-W_QKV_BYTES_F8 = QKV_OUT * HIDDEN
 W_QKV_BYTES_BF16 = QKV_OUT * HIDDEN * 2
-S_QKV_BYTES = (QKV_OUT // 128) * (HIDDEN // 128) * 512  # 81,920
-W_O_BYTES_F8 = HIDDEN * Q_OUT
 W_O_BYTES_BF16 = HIDDEN * Q_OUT * 2
-S_O_BYTES = (HIDDEN // 128) * (Q_OUT // 128) * 512  # 65,536
-W_GU_BYTES_F8 = (2 * INTER) * HIDDEN
 W_GU_BYTES_BF16 = (2 * INTER) * HIDDEN * 2
-S_GU_BYTES = (2 * INTER // 128) * (HIDDEN // 128) * 512  # 196,608
-W_DOWN_BYTES_F8 = HIDDEN * INTER
 W_DOWN_BYTES_BF16 = HIDDEN * INTER * 2
-S_DOWN_BYTES = (HIDDEN // 128) * (INTER // 128) * 512  # 98,304
 
-# Compile-time max supported token count (`P <= 8` fits one N=8 MMA tile).
-MEGAKERNEL_MAX_BATCH = 8
+# Production serving dispatch cap (`B in {1, 2, 4}`).
+MEGAKERNEL_MAX_BATCH = 4
 MEGAKERNEL_SERVE_MAX_BATCH = 4
+MEGAKERNEL_BARRIER_BYTES = 256
 DEFAULT_DOWN_SPLIT_K = 3
 MEGAKERNEL_MIN_COMPUTE_SMS = 1
 MEGAKERNEL_THREADS = 128
@@ -284,7 +275,7 @@ def optimal_num_ctas(device: torch.device, batch_size: int) -> int:
 def megakernel_scratch_layout(
     batch_size: int, num_ctas: int, *, splits: int | None = None
 ) -> dict[str, int]:
-    """Per-batch dedicated scratch buffer (~0.6-2.0 MiB, 256B aligned)."""
+    """Disposable write-before-read scratch buffer layout (~0.6-2.0 MiB, 256B aligned)."""
     resolved_splits = compute_splits(batch_size, num_ctas) if splits is None else int(splits)
     if resolved_splits < 1:
         raise ValueError(f"megakernel splits must be positive, got {resolved_splits}")
@@ -296,7 +287,6 @@ def megakernel_scratch_layout(
         layout[name] = off
         off = _align256(off + nbytes)
 
-    alloc("barrier", 256)
     alloc("res_tmp", batch_size * HIDDEN * 2)
     alloc("q_buf", batch_size * Q_OUT * 2)
     alloc("attn_out", batch_size * Q_OUT * 2)
@@ -415,12 +405,10 @@ def _record_megakernel_cooperative_capture(
 
 
 class _PersistentPaddleDecodeMegakernel18L:
-    """Single-launch SM120 cooperative megakernel for all 18 PaddleOCR-VL Ernie4_5 layers.
+    """Single-launch SM120 cooperative BF16 megakernel for all 18 PaddleOCR-VL Ernie4_5 layers.
 
-    Supports single-token decode (`B=1..8, W=1`) and multi-token causal verification
-    (`P <= 8` in one N=8 Tensor Core MMA tile) with 3D MRoPE `[16, 24, 24]` and optional
-    inline `tap_layers=(3, 8, 13, 16)` hidden-state capture. Runtime grid clamping is handled
-    via `cute.arch.grid_dim()[0]` so one compiled kernel executes at any grid size `>= 1`.
+    Supports single-token decode (`B in {1, 2, 4}`) with runtime grid clamping via
+    `cute.arch.grid_dim()[0]` so one compiled kernel executes at any grid size `>= 1`.
     """
 
     def __init__(
@@ -428,11 +416,8 @@ class _PersistentPaddleDecodeMegakernel18L:
         batch_size: int,
         num_seqs: int,
         max_splits: int,
-        is_mxfp8: bool,
         kv_fp8: bool,
         page_table_stride: int,
-        is_3d_rope: bool = False,
-        has_taps: bool = False,
         down_split_k: int = DEFAULT_DOWN_SPLIT_K,
     ):
         if not 1 <= batch_size <= MEGAKERNEL_MAX_BATCH:
@@ -445,11 +430,8 @@ class _PersistentPaddleDecodeMegakernel18L:
             raise ValueError(f"down_split_k must be 3 or 6 (exact divisor of 24/4), got {down_split_k}")
         self.batch_size = int(batch_size)
         self.num_seqs = int(num_seqs)
-        self.is_mxfp8 = bool(is_mxfp8)
         self.kv_fp8 = bool(kv_fp8)
         self.page_table_stride = int(page_table_stride)
-        self.is_3d_rope = bool(is_3d_rope)
-        self.has_taps = bool(has_taps)
         self.layout = megakernel_scratch_layout(self.batch_size, 0, splits=int(max_splits))
         self.splits = int(self.layout["splits"])
         self.o_split_k = 4  # 2048 / 4 = 512 = 4 warps x 128 -> 256 tiles
@@ -483,8 +465,6 @@ class _PersistentPaddleDecodeMegakernel18L:
         upd_fp32_base: Int64,
         has_upd: Int32,
         norm_w_ptr: Int64,
-        aux_base: Int64,
-        tap_slot: Int32,
         xn_smem,
         warp_smem,
         bid: Int32,
@@ -492,7 +472,7 @@ class _PersistentPaddleDecodeMegakernel18L:
         warp: Int32,
         lane: Int32,
     ):
-        """Standard non-zero-centered Ernie4_5RMSNorm(1024, 1e-5) into SMEM for P <= 8 with optional tap capture."""
+        """Standard non-zero-centered Ernie4_5RMSNorm(1024, 1e-5) into SMEM for B <= 4."""
         w0, w1, w2, w3 = ld_global_nc_v4_u32(norm_w_ptr + Int64(tid * 16))
         w_p = (w0, w1, w2, w3)
         for b in cutlass.range_constexpr(self.batch_size):
@@ -521,12 +501,6 @@ class _PersistentPaddleDecodeMegakernel18L:
                         res_tmp_base + Int64(b * HIDDEN * 2) + Int64(tid * 16),
                         h_out[0], h_out[1], h_out[2], h_out[3],
                     )
-                    if cutlass.const_expr(self.has_taps):
-                        if tap_slot >= Int32(0):
-                            st_global_v4_u32(
-                                aux_base + Int64(b * (4 * HIDDEN) * 2) + Int64(tap_slot) * Int64(HIDDEN * 2) + Int64(tid * 16),
-                                h_out[0], h_out[1], h_out[2], h_out[3],
-                            )
             else:
                 for i in cutlass.range_constexpr(4):
                     h0, h1 = _unpack_bf16x2_to_f32x2(r_p[i])
@@ -569,7 +543,6 @@ class _PersistentPaddleDecodeMegakernel18L:
         self,
         xn_smem,
         w_base: Int64,
-        s_base: Int64,
         row_a: Int32,
         row_b: Int32,
         warp: Int32,
@@ -584,63 +557,30 @@ class _PersistentPaddleDecodeMegakernel18L:
             chunk128 = warp * Int32(2) + Int32(step)
             k_col = chunk128 * Int32(128) + quad * Int32(32)
             sm_k = sm_tok_base + (k_col >> Int32(1))
-
-            if cutlass.const_expr(self.is_mxfp8):
-                g = chunk128 * Int32(4) + quad
-                w_off = Int64(k_col)
-                pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7 = ld_global_nc_evict_v8_u32(
-                    w_base + Int64(row_a) * Int64(HIDDEN) + w_off
+            ra_base = w_base + (Int64(row_a) * Int64(HIDDEN) + Int64(k_col)) * Int64(2)
+            rb_base = w_base + (Int64(row_b) * Int64(HIDDEN) + Int64(k_col)) * Int64(2)
+            for qtr in cutlass.range_constexpr(4):
+                q_bytes = Int64(qtr * 16)
+                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(ra_base + q_bytes)
+                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(rb_base + q_bytes)
+                s_idx = sm_k + Int32(qtr * 4)
+                x0 = xn_smem[s_idx]
+                x1 = xn_smem[s_idx + Int32(1)]
+                x2 = xn_smem[s_idx + Int32(2)]
+                x3 = xn_smem[s_idx + Int32(3)]
+                c0, c1, c2, c3 = bf16_mma_m16n8k16_f32(
+                    acc[0], acc[1], acc[2], acc[3], wa0, wb0, wa1, wb1, x0, x1
                 )
-                pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7 = ld_global_nc_evict_v8_u32(
-                    w_base + Int64(row_b) * Int64(HIDDEN) + w_off
+                c0, c1, c2, c3 = bf16_mma_m16n8k16_f32(
+                    c0, c1, c2, c3, wa2, wb2, wa3, wb3, x2, x3
                 )
-                sa = _ue8m0_to_bf16x2_sm120(Uint32(ld_global_nc_u8(s_base + _f8_128x4_offset(row_a, g, 8))))
-                sb = _ue8m0_to_bf16x2_sm120(Uint32(ld_global_nc_u8(s_base + _f8_128x4_offset(row_b, g, 8))))
-                pa_w = (pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7)
-                pb_w = (pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7)
-                for qtr in cutlass.range_constexpr(4):
-                    wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(pa_w[qtr * 2], sa)
-                    wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(pa_w[qtr * 2 + 1], sa)
-                    wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(pb_w[qtr * 2], sb)
-                    wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(pb_w[qtr * 2 + 1], sb)
-                    s_idx = sm_k + Int32(qtr * 4)
-                    x0 = xn_smem[s_idx]
-                    x1 = xn_smem[s_idx + Int32(1)]
-                    x2 = xn_smem[s_idx + Int32(2)]
-                    x3 = xn_smem[s_idx + Int32(3)]
-                    c0, c1, c2, c3 = bf16_mma_m16n8k16_f32(
-                        acc[0], acc[1], acc[2], acc[3], wa0, wb0, wa1, wb1, x0, x1
-                    )
-                    c0, c1, c2, c3 = bf16_mma_m16n8k16_f32(
-                        c0, c1, c2, c3, wa2, wb2, wa3, wb3, x2, x3
-                    )
-                    acc[0], acc[1], acc[2], acc[3] = c0, c1, c2, c3
-            else:
-                ra_base = w_base + (Int64(row_a) * Int64(HIDDEN) + Int64(k_col)) * Int64(2)
-                rb_base = w_base + (Int64(row_b) * Int64(HIDDEN) + Int64(k_col)) * Int64(2)
-                for qtr in cutlass.range_constexpr(4):
-                    q_bytes = Int64(qtr * 16)
-                    wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(ra_base + q_bytes)
-                    wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(rb_base + q_bytes)
-                    s_idx = sm_k + Int32(qtr * 4)
-                    x0 = xn_smem[s_idx]
-                    x1 = xn_smem[s_idx + Int32(1)]
-                    x2 = xn_smem[s_idx + Int32(2)]
-                    x3 = xn_smem[s_idx + Int32(3)]
-                    c0, c1, c2, c3 = bf16_mma_m16n8k16_f32(
-                        acc[0], acc[1], acc[2], acc[3], wa0, wb0, wa1, wb1, x0, x1
-                    )
-                    c0, c1, c2, c3 = bf16_mma_m16n8k16_f32(
-                        c0, c1, c2, c3, wa2, wb2, wa3, wb3, x2, x3
-                    )
-                    acc[0], acc[1], acc[2], acc[3] = c0, c1, c2, c3
+                acc[0], acc[1], acc[2], acc[3] = c0, c1, c2, c3
 
     @cute.jit
     def _mma_k128_gmem(
         self,
         x_base: Int64,
         w_base: Int64,
-        s_base: Int64,
         row_a: Int32,
         row_b: Int32,
         chunk128: Int32,
@@ -648,54 +588,25 @@ class _PersistentPaddleDecodeMegakernel18L:
         quad: Int32,
         acc,
         k_dim: cutlass.Constexpr[int],
-        k_tiles: cutlass.Constexpr[int],
     ):
         """Accumulate 1 chunk of 128 K-elements reading x from L2/GMEM (split-K W_o & W_down)."""
         k_col = chunk128 * Int32(128) + quad * Int32(32)
         tok = cutlass.min(group, Int32(self.batch_size - 1))
         x_tok_base = x_base + (Int64(tok) * Int64(k_dim) + Int64(k_col)) * Int64(2)
-
-        if cutlass.const_expr(self.is_mxfp8):
-            g = chunk128 * Int32(4) + quad
-            w_off = Int64(k_col)
-            pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7 = ld_global_nc_evict_v8_u32(
-                w_base + Int64(row_a) * Int64(k_dim) + w_off
+        ra_base = w_base + (Int64(row_a) * Int64(k_dim) + Int64(k_col)) * Int64(2)
+        rb_base = w_base + (Int64(row_b) * Int64(k_dim) + Int64(k_col)) * Int64(2)
+        for qtr in cutlass.range_constexpr(4):
+            q_bytes = Int64(qtr * 16)
+            wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(ra_base + q_bytes)
+            wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(rb_base + q_bytes)
+            x0, x1, x2, x3 = ld_global_cg_v4_u32(x_tok_base + q_bytes)
+            c0, c1, c2, c3 = bf16_mma_m16n8k16_f32(
+                acc[0], acc[1], acc[2], acc[3], wa0, wb0, wa1, wb1, x0, x1
             )
-            pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7 = ld_global_nc_evict_v8_u32(
-                w_base + Int64(row_b) * Int64(k_dim) + w_off
+            c0, c1, c2, c3 = bf16_mma_m16n8k16_f32(
+                c0, c1, c2, c3, wa2, wb2, wa3, wb3, x2, x3
             )
-            sa = _ue8m0_to_bf16x2_sm120(Uint32(ld_global_nc_u8(s_base + _f8_128x4_offset(row_a, g, k_tiles))))
-            sb = _ue8m0_to_bf16x2_sm120(Uint32(ld_global_nc_u8(s_base + _f8_128x4_offset(row_b, g, k_tiles))))
-            pa_w = (pa0, pa1, pa2, pa3, pa4, pa5, pa6, pa7)
-            pb_w = (pb0, pb1, pb2, pb3, pb4, pb5, pb6, pb7)
-            for qtr in cutlass.range_constexpr(4):
-                wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(pa_w[qtr * 2], sa)
-                wa2, wa3 = _e4m3x4_scaled_to_bf16x2x2_sm120(pa_w[qtr * 2 + 1], sa)
-                wb0, wb1 = _e4m3x4_scaled_to_bf16x2x2_sm120(pb_w[qtr * 2], sb)
-                wb2, wb3 = _e4m3x4_scaled_to_bf16x2x2_sm120(pb_w[qtr * 2 + 1], sb)
-                x0, x1, x2, x3 = ld_global_cg_v4_u32(x_tok_base + Int64(qtr * 16))
-                c0, c1, c2, c3 = bf16_mma_m16n8k16_f32(
-                    acc[0], acc[1], acc[2], acc[3], wa0, wb0, wa1, wb1, x0, x1
-                )
-                c0, c1, c2, c3 = bf16_mma_m16n8k16_f32(
-                    c0, c1, c2, c3, wa2, wb2, wa3, wb3, x2, x3
-                )
-                acc[0], acc[1], acc[2], acc[3] = c0, c1, c2, c3
-        else:
-            ra_base = w_base + (Int64(row_a) * Int64(k_dim) + Int64(k_col)) * Int64(2)
-            rb_base = w_base + (Int64(row_b) * Int64(k_dim) + Int64(k_col)) * Int64(2)
-            for qtr in cutlass.range_constexpr(4):
-                q_bytes = Int64(qtr * 16)
-                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(ra_base + q_bytes)
-                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(rb_base + q_bytes)
-                x0, x1, x2, x3 = ld_global_cg_v4_u32(x_tok_base + q_bytes)
-                c0, c1, c2, c3 = bf16_mma_m16n8k16_f32(
-                    acc[0], acc[1], acc[2], acc[3], wa0, wb0, wa1, wb1, x0, x1
-                )
-                c0, c1, c2, c3 = bf16_mma_m16n8k16_f32(
-                    c0, c1, c2, c3, wa2, wb2, wa3, wb3, x2, x3
-                )
-                acc[0], acc[1], acc[2], acc[3] = c0, c1, c2, c3
+            acc[0], acc[1], acc[2], acc[3] = c0, c1, c2, c3
 
     @cute.jit
     def _reduce_4warps_smem(self, acc, warp: Int32, lane: Int32, red_smem):
@@ -731,15 +642,11 @@ class _PersistentPaddleDecodeMegakernel18L:
         norm1_all: cute.Pointer,
         norm2_all: cute.Pointer,
         w_qkv_all: cute.Pointer,
-        s_qkv_all: cute.Pointer,
         w_o_all: cute.Pointer,
-        s_o_all: cute.Pointer,
         w_gu_all: cute.Pointer,
-        s_gu_all: cute.Pointer,
         w_down_all: cute.Pointer,
-        s_down_all: cute.Pointer,
         scratch: cute.Pointer,
-        aux_ptr: cute.Pointer,
+        barrier: cute.Pointer,
         k0: cute.Pointer, k1: cute.Pointer, k2: cute.Pointer, k3: cute.Pointer, k4: cute.Pointer, k5: cute.Pointer,
         k6: cute.Pointer, k7: cute.Pointer, k8: cute.Pointer, k9: cute.Pointer, k10: cute.Pointer, k11: cute.Pointer,
         k12: cute.Pointer, k13: cute.Pointer, k14: cute.Pointer, k15: cute.Pointer, k16: cute.Pointer, k17: cute.Pointer,
@@ -751,8 +658,7 @@ class _PersistentPaddleDecodeMegakernel18L:
     ):
         self.kernel(
             residual, rope_pos, slots, page_table, lengths, query_start_loc, live_counts, inv_freq,
-            norm1_all, norm2_all, w_qkv_all, s_qkv_all, w_o_all, s_o_all, w_gu_all, s_gu_all,
-            w_down_all, s_down_all, scratch, aux_ptr,
+            norm1_all, norm2_all, w_qkv_all, w_o_all, w_gu_all, w_down_all, scratch, barrier,
             k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16, k17,
             v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17,
         ).launch(
@@ -777,15 +683,11 @@ class _PersistentPaddleDecodeMegakernel18L:
         norm1_all: cute.Pointer,
         norm2_all: cute.Pointer,
         w_qkv_all: cute.Pointer,
-        s_qkv_all: cute.Pointer,
         w_o_all: cute.Pointer,
-        s_o_all: cute.Pointer,
         w_gu_all: cute.Pointer,
-        s_gu_all: cute.Pointer,
         w_down_all: cute.Pointer,
-        s_down_all: cute.Pointer,
         scratch: cute.Pointer,
-        aux_ptr: cute.Pointer,
+        barrier: cute.Pointer,
         k0: cute.Pointer, k1: cute.Pointer, k2: cute.Pointer, k3: cute.Pointer, k4: cute.Pointer, k5: cute.Pointer,
         k6: cute.Pointer, k7: cute.Pointer, k8: cute.Pointer, k9: cute.Pointer, k10: cute.Pointer, k11: cute.Pointer,
         k12: cute.Pointer, k13: cute.Pointer, k14: cute.Pointer, k15: cute.Pointer, k16: cute.Pointer, k17: cute.Pointer,
@@ -829,8 +731,7 @@ class _PersistentPaddleDecodeMegakernel18L:
         live_seqs = _ld_global_nc_i32(Int64(live_counts.toint()) + Int64(4))
 
         scr_base = Int64(scratch.toint())
-        aux_base = Int64(aux_ptr.toint())
-        bar_addr = scr_base + Int64(self.layout["barrier"])
+        bar_addr = Int64(barrier.toint())
         res_tmp_base = scr_base + Int64(self.layout["res_tmp"])
         qbuf_base = scr_base + Int64(self.layout["q_buf"])
         attn_base = scr_base + Int64(self.layout["attn_out"])
@@ -840,48 +741,40 @@ class _PersistentPaddleDecodeMegakernel18L:
         so_base = scr_base + Int64(self.layout["split_o"])
         sml_base = scr_base + Int64(self.layout["split_ml"])
 
+        # Zero Layer 0 FP32 split-K accumulators before Layer 0's first grid barrier so
+        # shared scratch survives cross-batch (B=1/2/4) aliasing and disposable sentinel fills.
+        b_init = bid
+        while b_init < Int32(self.batch_size):
+            o_off = ofp32_base + Int64(b_init) * Int64(HIDDEN * 4) + Int64(tid * 32)
+            d_off = down_base + Int64(b_init) * Int64(HIDDEN * 4) + Int64(tid * 32)
+            for i in cutlass.range_constexpr(8):
+                st_global_f32(o_off + Int64(i * 4), Float32(0.0))
+                st_global_f32(d_off + Int64(i * 4), Float32(0.0))
+            b_init = b_init + gdim
+
         bar_slot = _ld_global_acquire_i32(bar_addr + Int64(12))
         acc = cute.make_rmem_tensor((4,), Float32)
-
-        w_qkv_stride = W_QKV_BYTES_F8 if self.is_mxfp8 else W_QKV_BYTES_BF16
-        w_o_stride = W_O_BYTES_F8 if self.is_mxfp8 else W_O_BYTES_BF16
-        w_gu_stride = W_GU_BYTES_F8 if self.is_mxfp8 else W_GU_BYTES_BF16
-        w_down_stride = W_DOWN_BYTES_F8 if self.is_mxfp8 else W_DOWN_BYTES_BF16
 
         for layer in range(NUM_LAYERS):
             li = Int64(layer)
             n1_ptr = Int64(norm1_all.toint()) + li * Int64(NORM_LAYER_BYTES)
             n2_ptr = Int64(norm2_all.toint()) + li * Int64(NORM_LAYER_BYTES)
-            wqkv_ptr = Int64(w_qkv_all.toint()) + li * Int64(w_qkv_stride)
-            sqkv_ptr = Int64(s_qkv_all.toint()) + li * Int64(S_QKV_BYTES)
-            wo_ptr = Int64(w_o_all.toint()) + li * Int64(w_o_stride)
-            so_w_ptr = Int64(s_o_all.toint()) + li * Int64(S_O_BYTES)
-            wgu_ptr = Int64(w_gu_all.toint()) + li * Int64(w_gu_stride)
-            sgu_ptr = Int64(s_gu_all.toint()) + li * Int64(S_GU_BYTES)
-            wd_ptr = Int64(w_down_all.toint()) + li * Int64(w_down_stride)
-            sd_ptr = Int64(s_down_all.toint()) + li * Int64(S_DOWN_BYTES)
+            wqkv_ptr = Int64(w_qkv_all.toint()) + li * Int64(W_QKV_BYTES_BF16)
+            wo_ptr = Int64(w_o_all.toint()) + li * Int64(W_O_BYTES_BF16)
+            wgu_ptr = Int64(w_gu_all.toint()) + li * Int64(W_GU_BYTES_BF16)
+            wd_ptr = Int64(w_down_all.toint()) + li * Int64(W_DOWN_BYTES_BF16)
             k_cache_ptr = kv_ptrs[layer]
             v_cache_ptr = kv_ptrs[layer + Int32(18)]
 
             # ------------------------------------------------------------------
-            # STAGE 1+2: In-SMEM RMSNorm (+ inline DFlash2 tap_layers=(3,8,13,16)) + RoPE-Paired W_qkv + 3D MRoPE + KV Write
+            # STAGE 1+2: In-SMEM RMSNorm + RoPE-Paired W_qkv + 1D RoPE + KV Write
             # 160 tiles distributed grid-stride across active CTAs (single pass when gdim >= 160).
             # ------------------------------------------------------------------
             if bid < Int32(160):
-                tap_slot = Int32(-1)
-                if cutlass.const_expr(self.has_taps):
-                    if layer == Int32(4):
-                        tap_slot = Int32(0)
-                    elif layer == Int32(9):
-                        tap_slot = Int32(1)
-                    elif layer == Int32(14):
-                        tap_slot = Int32(2)
-                    elif layer == Int32(17):
-                        tap_slot = Int32(3)
                 self._rmsnorm_1024_into_smem(
                     res_base, res_tmp_base, down_base,
                     Int32(1) if layer > Int32(0) else Int32(0),
-                    n1_ptr, aux_base, tap_slot, xn_smem, warp_smem, bid, tid, warp, lane,
+                    n1_ptr, xn_smem, warp_smem, bid, tid, warp, lane,
                 )
                 qkv_tile = bid
                 while qkv_tile < Int32(160):
@@ -895,22 +788,18 @@ class _PersistentPaddleDecodeMegakernel18L:
                     acc[1] = Float32(0.0)
                     acc[2] = Float32(0.0)
                     acc[3] = Float32(0.0)
-                    self._mma_k1024_smem(xn_smem, wqkv_ptr, sqkv_ptr, row_a, row_b, warp, group, quad, acc)
+                    self._mma_k1024_smem(xn_smem, wqkv_ptr, row_a, row_b, warp, group, quad, acc)
                     v0_s, v1_s, v2_s, v3_s = self._reduce_4warps_smem(acc, warp, lane, red_smem)
 
                     if warp == Int32(0):
                         freq = ld_global_nc_f32(inv_base + Int64(d_lo * 4))
-                        axis = Int32(0) if d_lo < Int32(16) else (Int32(1) if d_lo < Int32(40) else Int32(2))
                         for sub_t in cutlass.range_constexpr(2):
                             tok = quad * Int32(2) + Int32(sub_t)
                             if tok < Int32(self.batch_size):
                                 xa = Float32(BFloat16(v0_s if cutlass.const_expr(sub_t == 0) else v1_s))
                                 xb = Float32(BFloat16(v2_s if cutlass.const_expr(sub_t == 0) else v3_s))
                                 if head < Int32(18):
-                                    if cutlass.const_expr(self.is_3d_rope):
-                                        p_val = _ld_global_nc_i64(rpos_base + Int64(tok * Int32(3) + axis) * Int64(8))
-                                    else:
-                                        p_val = _ld_global_nc_i64(rpos_base + Int64(tok) * Int64(8))
+                                    p_val = _ld_global_nc_i64(rpos_base + Int64(tok) * Int64(8))
                                     if p_val < Int64(0):
                                         p_val = Int64(0)
                                     ang = Float32(p_val) * freq
@@ -1232,7 +1121,7 @@ class _PersistentPaddleDecodeMegakernel18L:
                 acc[2] = Float32(0.0)
                 acc[3] = Float32(0.0)
                 chunk128 = ks * Int32(4) + warp
-                self._mma_k128_gmem(attn_base, wo_ptr, so_w_ptr, row_a, row_b, chunk128, group, quad, acc, Q_OUT, 16)
+                self._mma_k128_gmem(attn_base, wo_ptr, row_a, row_b, chunk128, group, quad, acc, Q_OUT)
                 v0_s, v1_s, v2_s, v3_s = self._reduce_4warps_smem(acc, warp, lane, red_smem)
                 if warp == Int32(0):
                     for sub_t in cutlass.range_constexpr(2):
@@ -1251,7 +1140,7 @@ class _PersistentPaddleDecodeMegakernel18L:
             # 384 paired tiles into act_buf.
             # ------------------------------------------------------------------
             self._rmsnorm_1024_into_smem(
-                res_base, res_tmp_base, ofp32_base, Int32(1), n2_ptr, aux_base, Int32(-1), xn_smem, warp_smem, bid, tid, warp, lane
+                res_base, res_tmp_base, ofp32_base, Int32(1), n2_ptr, xn_smem, warp_smem, bid, tid, warp, lane
             )
             tile_g = bid
             while tile_g < Int32(INTER // 8):
@@ -1261,7 +1150,7 @@ class _PersistentPaddleDecodeMegakernel18L:
                 acc[1] = Float32(0.0)
                 acc[2] = Float32(0.0)
                 acc[3] = Float32(0.0)
-                self._mma_k1024_smem(xn_smem, wgu_ptr, sgu_ptr, row_a, row_b, warp, group, quad, acc)
+                self._mma_k1024_smem(xn_smem, wgu_ptr, row_a, row_b, warp, group, quad, acc)
                 v0_s, v1_s, v2_s, v3_s = self._reduce_4warps_smem(acc, warp, lane, red_smem)
                 if warp == Int32(0):
                     for sub_t in cutlass.range_constexpr(2):
@@ -1296,7 +1185,7 @@ class _PersistentPaddleDecodeMegakernel18L:
                 acc[3] = Float32(0.0)
                 for step in cutlass.range_constexpr(self.down_chunks_per_warp):
                     chunk128 = (ks * Int32(self.down_chunks_per_warp) + Int32(step)) * Int32(4) + warp
-                    self._mma_k128_gmem(act_base, wd_ptr, sd_ptr, row_a, row_b, chunk128, group, quad, acc, INTER, 24)
+                    self._mma_k128_gmem(act_base, wd_ptr, row_a, row_b, chunk128, group, quad, acc, INTER)
                 v0_s, v1_s, v2_s, v3_s = self._reduce_4warps_smem(acc, warp, lane, red_smem)
                 if warp == Int32(0):
                     for sub_t in cutlass.range_constexpr(2):
@@ -1348,12 +1237,9 @@ def get_compiled_megakernel(
     device: torch.device,
     batch_size: int,
     num_seqs: int,
-    is_mxfp8: bool,
     kv_fp8: bool,
     page_table_stride: int,
     *,
-    is_3d_rope: bool = False,
-    has_taps: bool = False,
     down_split_k: int = DEFAULT_DOWN_SPLIT_K,
     max_splits: int | None = None,
 ):
@@ -1363,22 +1249,18 @@ def get_compiled_megakernel(
         else int(max_splits)
     )
     key = (
-        "paddle_decode_megakernel_18l_coop",
+        "paddle_decode_megakernel_18l_bf16_coop",
         torch.cuda.get_device_capability(device),
         int(batch_size),
         int(num_seqs),
         int(resolved_splits),
-        bool(is_mxfp8),
         bool(kv_fp8),
         int(page_table_stride),
-        bool(is_3d_rope),
-        bool(has_taps),
         int(down_split_k),
     )
     with _LOCK:
         compiled = _CACHE.get(key)
         if compiled is None:
-            w_t = Uint8 if is_mxfp8 else BFloat16
             kv_t = Uint8 if kv_fp8 else BFloat16
             with torch.cuda.device(device):
                 compiled = b12x_compile(
@@ -1386,11 +1268,8 @@ def get_compiled_megakernel(
                         batch_size,
                         num_seqs,
                         resolved_splits,
-                        is_mxfp8,
                         kv_fp8,
                         page_table_stride,
-                        is_3d_rope=is_3d_rope,
-                        has_taps=has_taps,
                         down_split_k=down_split_k,
                     ),
                     _dummy_ptr(BFloat16, 16),  # residual
@@ -1403,20 +1282,16 @@ def get_compiled_megakernel(
                     _dummy_ptr(Float32, 16),   # inv_freq
                     _dummy_ptr(BFloat16, 16),  # norm1_all
                     _dummy_ptr(BFloat16, 16),  # norm2_all
-                    _dummy_ptr(w_t, 16),       # w_qkv_all
-                    _dummy_ptr(Uint8, 16),     # s_qkv_all
-                    _dummy_ptr(w_t, 16),       # w_o_all
-                    _dummy_ptr(Uint8, 16),     # s_o_all
-                    _dummy_ptr(w_t, 16),       # w_gu_all
-                    _dummy_ptr(Uint8, 16),     # s_gu_all
-                    _dummy_ptr(w_t, 16),       # w_down_all
-                    _dummy_ptr(Uint8, 16),     # s_down_all
-                    _dummy_ptr(Uint8, 256),    # scratch
-                    _dummy_ptr(BFloat16, 16),  # aux_ptr
+                    _dummy_ptr(BFloat16, 16),  # w_qkv_all
+                    _dummy_ptr(BFloat16, 16),  # w_o_all
+                    _dummy_ptr(BFloat16, 16),  # w_gu_all
+                    _dummy_ptr(BFloat16, 16),  # w_down_all
+                    _dummy_ptr(Uint8, 256),    # scratch (disposable)
+                    _dummy_ptr(Uint8, 256),    # barrier (persistent)
                     *[_dummy_ptr(kv_t, 16) for _ in range(36)],
                     Int32(max(1, optimal_num_ctas(device, batch_size))),
                     current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("paddle.decode_megakernel_18l_coop", 1, key),
+                    compile_spec=KernelCompileSpec.from_key("paddle.decode_megakernel_18l_coop", 2, key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -1424,7 +1299,7 @@ def get_compiled_megakernel(
 
 @torch.library.custom_op(
     "flare_paddle::decode_megakernel_18l",
-    mutates_args=("residual", "scratch", "auxiliary", "k_caches", "v_caches"),
+    mutates_args=("residual", "scratch", "barrier", "k_caches", "v_caches"),
 )
 def _op_decode_megakernel_18l(
     residual: torch.Tensor,
@@ -1438,21 +1313,14 @@ def _op_decode_megakernel_18l(
     norm1_all: torch.Tensor,
     norm2_all: torch.Tensor,
     w_qkv_all: torch.Tensor,
-    s_qkv_all: torch.Tensor,
     w_o_all: torch.Tensor,
-    s_o_all: torch.Tensor,
     w_gu_all: torch.Tensor,
-    s_gu_all: torch.Tensor,
     w_down_all: torch.Tensor,
-    s_down_all: torch.Tensor,
     scratch: torch.Tensor,
-    auxiliary: torch.Tensor,
+    barrier: torch.Tensor,
     k_caches: list[torch.Tensor],
     v_caches: list[torch.Tensor],
-    is_mxfp8: bool,
     kv_fp8: bool,
-    is_3d_rope: bool,
-    has_taps: bool,
     down_split_k: int,
     grid_x: int = 0,
 ) -> None:
@@ -1463,11 +1331,8 @@ def _op_decode_megakernel_18l(
         residual.device,
         batch_size,
         num_seqs,
-        is_mxfp8,
         kv_fp8,
         pt_stride,
-        is_3d_rope=is_3d_rope,
-        has_taps=has_taps,
         down_split_k=down_split_k,
     )
     if grid_x < 0:
@@ -1477,7 +1342,6 @@ def _op_decode_megakernel_18l(
         if grid_x > 0
         else resolve_launch_grid_x(compiled, residual.device, batch_size)
     )
-    w_t = Uint8 if is_mxfp8 else BFloat16
     kv_t = Uint8 if kv_fp8 else BFloat16
     args = [
         _ptr(residual, BFloat16, 16),
@@ -1490,16 +1354,12 @@ def _op_decode_megakernel_18l(
         _ptr(inv_freq, Float32, 16),
         _ptr(norm1_all, BFloat16, 16),
         _ptr(norm2_all, BFloat16, 16),
-        _ptr(w_qkv_all, w_t, 16),
-        _ptr(s_qkv_all, Uint8, 16),
-        _ptr(w_o_all, w_t, 16),
-        _ptr(s_o_all, Uint8, 16),
-        _ptr(w_gu_all, w_t, 16),
-        _ptr(s_gu_all, Uint8, 16),
-        _ptr(w_down_all, w_t, 16),
-        _ptr(s_down_all, Uint8, 16),
+        _ptr(w_qkv_all, BFloat16, 16),
+        _ptr(w_o_all, BFloat16, 16),
+        _ptr(w_gu_all, BFloat16, 16),
+        _ptr(w_down_all, BFloat16, 16),
         _ptr(scratch, Uint8, 256),
-        _ptr(auxiliary, BFloat16, 16),
+        _ptr(barrier, Uint8, 256),
     ]
     args.extend(_ptr(t, kv_t, 16) for t in k_caches)
     args.extend(_ptr(t, kv_t, 16) for t in v_caches)
@@ -1513,9 +1373,8 @@ def _op_decode_megakernel_18l(
 @_op_decode_megakernel_18l.register_fake
 def _fake_decode_megakernel_18l(
     residual, rope_pos, slots, page_table, lengths, query_start_loc, live_counts, inv_freq,
-    norm1_all, norm2_all, w_qkv_all, s_qkv_all, w_o_all, s_o_all, w_gu_all, s_gu_all,
-    w_down_all, s_down_all, scratch, auxiliary, k_caches, v_caches, is_mxfp8, kv_fp8, is_3d_rope, has_taps, down_split_k,
-    grid_x=0,
+    norm1_all, norm2_all, w_qkv_all, w_o_all, w_gu_all, w_down_all,
+    scratch, barrier, k_caches, v_caches, kv_fp8, down_split_k, grid_x=0,
 ) -> None:
     pass
 
@@ -1531,20 +1390,19 @@ def cute_decode_megakernel_18l(
     inv_freq: torch.Tensor,
     stacked,
     scratch: torch.Tensor,
+    barrier: torch.Tensor,
     k_caches: list[torch.Tensor] | tuple[torch.Tensor, ...],
     v_caches: list[torch.Tensor] | tuple[torch.Tensor, ...],
     *,
-    auxiliary: torch.Tensor | None = None,
     down_split_k: int = DEFAULT_DOWN_SPLIT_K,
     grid_x: int | None = None,
 ) -> None:
-    """Invoke the single-launch persistent 18-layer SM120 decode/verify megakernel (BF16 or MXFP8)."""
-    is_mxfp8 = bool(stacked.is_mxfp8)
+    """Invoke the single-launch persistent 18-layer SM120 BF16 decode megakernel."""
+    if barrier.nbytes < MEGAKERNEL_BARRIER_BYTES:
+        raise ValueError(
+            f"megakernel barrier requires at least {MEGAKERNEL_BARRIER_BYTES} bytes, got {barrier.nbytes}"
+        )
     kv_fp8 = k_caches[0].dtype == torch.float8_e4m3fn
-    is_3d_rope = rope_pos.ndim == 2 and int(rope_pos.shape[1]) == 3
-    has_taps = auxiliary is not None
-    dummy_s = stacked.norm1_all
-    aux_t = auxiliary if has_taps else residual
     resolved_grid_x = 0 if grid_x is None else int(grid_x)
     if grid_x is not None and resolved_grid_x < 1:
         raise ValueError(f"megakernel grid_x must be positive when specified, got {grid_x}")
@@ -1560,21 +1418,14 @@ def cute_decode_megakernel_18l(
         stacked.norm1_all,
         stacked.norm2_all,
         stacked.w_qkv_all,
-        stacked.s_qkv_all if is_mxfp8 else dummy_s,
         stacked.w_o_all,
-        stacked.s_o_all if is_mxfp8 else dummy_s,
         stacked.w_gu_all,
-        stacked.s_gu_all if is_mxfp8 else dummy_s,
         stacked.w_down_all,
-        stacked.s_down_all if is_mxfp8 else dummy_s,
         scratch,
-        aux_t,
+        barrier,
         list(k_caches),
         list(v_caches),
-        is_mxfp8,
         kv_fp8,
-        is_3d_rope,
-        has_taps,
         int(down_split_k),
         resolved_grid_x,
     )

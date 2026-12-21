@@ -345,6 +345,7 @@ class PreparedDecoder:
         vision_state=None,
         sample: bool = True,
         megakernel_scratch: torch.Tensor | None = None,
+        megakernel_barrier: torch.Tensor | None = None,
         tap_layers: tuple[int, ...] = (),
         down_split_k: int = DEFAULT_DOWN_SPLIT_K,
         vocabulary_parallel: bool = False,
@@ -359,6 +360,7 @@ class PreparedDecoder:
         self.sample = bool(sample)
         self.vision = vision_state if mode == "prefill" else None
         self.megakernel_scratch = megakernel_scratch
+        self.megakernel_barrier = megakernel_barrier
         self.down_split_k = int(down_split_k)
 
         config = weights.config
@@ -387,8 +389,8 @@ class PreparedDecoder:
             and width == 1
             and not self.tap_layers
             and megakernel_scratch is not None
+            and megakernel_barrier is not None
             and getattr(weights, "stacked_llm", None) is not None
-            and not weights.stacked_llm.is_mxfp8
             and 1 <= tokens <= MEGAKERNEL_SERVE_MAX_BATCH
             and 1 <= num_seqs <= MEGAKERNEL_SERVE_MAX_BATCH
         )
@@ -485,9 +487,9 @@ class PreparedDecoder:
                 self.inv_freq,
                 self.weights.stacked_llm,
                 self.megakernel_scratch,
+                self.megakernel_barrier,
                 self._k_caches,
                 self._v_caches,
-                auxiliary=None,
                 down_split_k=self.down_split_k,
             )
         else:

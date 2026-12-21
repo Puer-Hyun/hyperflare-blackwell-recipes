@@ -33,7 +33,7 @@ from hyperflare_recipes.recipes.paddleocr_vl import (
 from hyperflare_recipes.recipes.paddleocr_vl import cute_decode_megakernel as megakernel
 from ignition.declaration import Recipe
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext
+from ignition.parameters import ParameterContext, SpeculationParameters
 from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.execution import GraphSignature
 
@@ -73,6 +73,8 @@ def test_recipe_registration_and_torch_free_declaration():
     assert resolved.checkpoint.repository == "PaddlePaddle/PaddleOCR-VL-1.8"
     assert len(resolved.checkpoint.revision) == 40
     assert resolved.checkpoint.architecture == "PaddleOCRVLForConditionalGeneration"
+    assert resolved.checkpoint.draft_bytes == 0
+    assert resolved.recipe.speculation is None
     if "matches_config" in Recipe.__dataclass_fields__:
         assert resolved.recipe.matches_config is config.matches_paddleocr_vl_config
 
@@ -200,15 +202,23 @@ def test_resolve_local_draft_snapshot_and_no_env_var_switch(tmp_path, monkeypatc
 
 
 def test_no_draft_option_clears_speculation_and_rejects_draft_checkpoint():
-    params = recipe.RECIPE.parameters
-    ctx = ParameterContext(recipe=recipe.RECIPE, checkpoint=recipe.RECIPE.checkpoints[0], root=params)
-    no_draft_opts = recipe.PaddleOCRVLOptions(no_draft=True)
-    cleared = no_draft_opts.adjust_resolved(params, ctx)
+    base_params = recipe.RECIPE.parameters
+    assert base_params.speculation is None
+    base_ctx = ParameterContext(recipe=recipe.RECIPE, checkpoint=recipe.RECIPE.checkpoints[0], root=base_params)
+    with pytest.raises(UsageError, match="--draft-checkpoint requires enabled DFlash2 speculation"):
+        recipe.PaddleOCRVLOptions(draft_checkpoint="/tmp/draft").validate(base_ctx)
+
+    spec_params = replace(
+        base_params,
+        speculation=SpeculationParameters(draft_tokens=7, method="dflash2", supported_methods=("dflash2",)),
+    )
+    spec_ctx = ParameterContext(recipe=recipe.RECIPE, checkpoint=recipe.RECIPE.checkpoints[0], root=spec_params)
+    cleared = recipe.PaddleOCRVLOptions(no_draft=True).adjust_resolved(spec_params, spec_ctx)
     assert cleared.speculation is None
 
     conflict = recipe.PaddleOCRVLOptions(no_draft=True, draft_checkpoint="/tmp/draft")
     with pytest.raises(UsageError, match="--no-draft cannot be combined with --draft-checkpoint"):
-        conflict.validate(ctx)
+        conflict.validate(spec_ctx)
 
 
 def test_frontend_contract_and_chat_template_assets(tmp_path):
@@ -263,7 +273,7 @@ def test_paged_batch_packed_prefill_allows_validate_prefill(monkeypatch):
         lambda *a, **kw: SimpleNamespace(prepare=lambda: None, functional=lambda **_: None),
     )
 
-    rows, tokens = 4, 32
+    rows, tokens, cap = 4, 32, 8
     metadata = SimpleNamespace(
         starts=torch.zeros(rows, dtype=torch.int64),
         token_ids=torch.zeros(tokens, dtype=torch.int64),
@@ -279,13 +289,27 @@ def test_paged_batch_packed_prefill_allows_validate_prefill(monkeypatch):
         token_page_table=torch.zeros((tokens, 4), dtype=torch.int32),
         live_counts=torch.zeros(2, dtype=torch.int32),
     )
-    requests = SimpleNamespace(capacity=8, vocab_size=1024)
-    inputs = SimpleNamespace(
-        row_slot_ids=torch.zeros(rows, dtype=torch.int32),
-        row_generations=torch.zeros(rows, dtype=torch.int64),
-        live_rows=torch.zeros(1, dtype=torch.int32),
+    requests = SimpleNamespace(
+        capacity=cap,
+        vocab_size=1024,
+        generation=torch.ones(cap, dtype=torch.int64),
+        consumed_tokens=torch.zeros(cap, dtype=torch.int64),
+        pending_token=torch.full((cap,), -1, dtype=torch.int64),
+        status=torch.ones(cap, dtype=torch.int32),
     )
-    pool = SimpleNamespace(layout=SimpleNamespace(rotary_region=None))
+    inputs = SimpleNamespace(
+        row_slot_ids=torch.arange(rows, dtype=torch.int32),
+        row_generations=torch.ones(rows, dtype=torch.int64),
+        live_rows=torch.tensor([rows], dtype=torch.int32),
+        query_lengths=torch.full((rows,), 4, dtype=torch.int32),
+        page_tables=torch.zeros((cap, 4), dtype=torch.int32),
+        request_state_rows=torch.ones((cap, 1), dtype=torch.int64),
+        token_ids=torch.zeros(tokens, dtype=torch.int64),
+    )
+    pool = SimpleNamespace(
+        layout=SimpleNamespace(rotary_region=None),
+        memory_capacity=torch.tensor([16, 16], dtype=torch.int64),
+    )
 
     def validator(toks, lens):
         return torch.ones(rows, dtype=torch.bool)
@@ -300,6 +324,21 @@ def test_paged_batch_packed_prefill_allows_validate_prefill(monkeypatch):
         validate_prefill=validator,
     )
     assert batch.validate_prefill is validator
+    batch.validate()
+
+    # Scalar or single-element masks must fail closed for multi-row packed prefill.
+    for bad_mask in (torch.tensor(True), torch.tensor([True])):
+        bad_batch = paged_batch.PreparedBatch(
+            inputs,
+            requests,
+            metadata,
+            mode="prefill",
+            shard=SimpleNamespace(rank=0, world_size=1),
+            pool=pool,
+            validate_prefill=lambda _t, _l, m=bad_mask: m,
+        )
+        with pytest.raises(ValueError, match=r"validate_prefill must return shape \(4,\)"):
+            bad_batch.validate()
 
     bad_metadata = SimpleNamespace(**{**metadata.__dict__, "sample_indices": torch.arange(rows - 1, dtype=torch.int64)})
     with pytest.raises(ValueError, match="one sample index per request row"):
@@ -321,14 +360,25 @@ def test_paged_tma_supports_dim_128_256_and_packed_pages(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
     for dim in (128, 256):
-        for batch_rows in (1, 4):
-            q = torch.empty((128, 16, dim), dtype=torch.float8_e4m3fn)
+        # Single-row TMA accepts both BF16 and FP8 queries.
+        for q_dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            q = torch.empty((128, 16, dim), dtype=q_dtype)
             k = torch.empty((4, 128, 2, dim), dtype=torch.float8_e4m3fn)
             v = torch.empty((4, 128, 2, dim), dtype=torch.float8_e4m3fn)
-            pages = torch.zeros((batch_rows, 4), dtype=torch.int32)
-            cu = torch.zeros((batch_rows + 1,), dtype=torch.int32)
+            pages = torch.zeros((1, 4), dtype=torch.int32)
+            cu = torch.zeros((2,), dtype=torch.int32)
             out = torch.empty((128, 16, dim), dtype=torch.bfloat16)
             assert paged_tma.supports(q, k, v, pages, cu, out) is True
+
+        # Multi-row packed TMA admits explicit FP8-query callers and rejects BF16-query callers.
+        for q_dtype, expected in ((torch.float8_e4m3fn, True), (torch.bfloat16, False)):
+            q = torch.empty((128, 16, dim), dtype=q_dtype)
+            k = torch.empty((4, 128, 2, dim), dtype=torch.float8_e4m3fn)
+            v = torch.empty((4, 128, 2, dim), dtype=torch.float8_e4m3fn)
+            pages = torch.zeros((4, 4), dtype=torch.int32)
+            cu = torch.zeros((5,), dtype=torch.int32)
+            out = torch.empty((128, 16, dim), dtype=torch.bfloat16)
+            assert paged_tma.supports(q, k, v, pages, cu, out) is expected
 
     # Unsupported head_dim, empty pages, short rows, and non-SM120/121 fail closed.
     for dim, rows, page_rows, cap in (
@@ -352,15 +402,18 @@ def test_megakernel_cooperative_sm_contract_and_grid_sizing(monkeypatch):
     from b12x._lib.utils.device import track_capture_min_compute_sms
     from ignition.runtime_patches.static_triton import track_capture_cooperative_policies
 
+    assert megakernel.MEGAKERNEL_MAX_BATCH == 4
     assert megakernel.MEGAKERNEL_SERVE_MAX_BATCH == 4
+    assert megakernel.MEGAKERNEL_BARRIER_BYTES == 256
 
-    # 1. Verify layout & split invariants across B=1..8 and arbitrary CTA counts.
+    # 1. Verify disposable scratch layout excludes persistent barrier and aligns cleanly across B=1..4.
     for b in range(1, megakernel.MEGAKERNEL_MAX_BATCH + 1):
         for ctas in (1, 2, 32, 80, 376):
             layout = megakernel.megakernel_scratch_layout(b, ctas)
+            assert "barrier" not in layout
             assert layout["splits"] >= 1
             assert layout["total_bytes"] % 256 == 0
-            assert layout["split_ml"] > layout["split_o"] > layout["barrier"] == 0
+            assert layout["split_ml"] > layout["split_o"] > layout["down_fp32"] > layout["o_fp32"] > layout["res_tmp"] == 0
 
     # 2. Verify resolve_launch_grid_x and optimal_num_ctas scale with active SM count and occupancy.
     fake_compiled = SimpleNamespace()

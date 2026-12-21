@@ -37,23 +37,17 @@ from .config import (
 
 @dataclass(frozen=True)
 class StackedLLMWeights:
-    """Zero-copy stacked [18, ...] persistent weights for the SM120 18-layer decode megakernel.
+    """Zero-copy stacked [18, ...] persistent BF16 weights for the SM120 18-layer decode megakernel.
 
-    Supports both BF16 (`is_mxfp8=False`) and MXFP8 (`is_mxfp8=True`) body weights.
     Each `DecoderLayerWeights[i]` holds zero-copy views into these tensors.
     """
 
-    is_mxfp8: bool
     norm1_all: torch.Tensor
     norm2_all: torch.Tensor
     w_qkv_all: torch.Tensor
-    s_qkv_all: torch.Tensor | None
     w_o_all: torch.Tensor
-    s_o_all: torch.Tensor | None
     w_gu_all: torch.Tensor
-    s_gu_all: torch.Tensor | None
     w_down_all: torch.Tensor
-    s_down_all: torch.Tensor | None
 
 
 @weight_container(("qkv", "output", "mlp", "input_norm", "post_attention_norm"))
@@ -240,19 +234,7 @@ class ModelWeights:
                         )
                     )
 
-                stacked_llm = StackedLLMWeights(
-                    is_mxfp8=True,
-                    norm1_all=norm1_all,
-                    norm2_all=norm2_all,
-                    w_qkv_all=w_qkv_all.view(torch.uint8),
-                    s_qkv_all=sm_qkv_all,
-                    w_o_all=w_o_all.view(torch.uint8),
-                    s_o_all=sm_o_all,
-                    w_gu_all=w_gu_all.view(torch.uint8),
-                    s_gu_all=sm_gu_all,
-                    w_down_all=w_down_all.view(torch.uint8),
-                    s_down_all=sm_down_all,
-                )
+                stacked_llm = None
             else:
                 # BF16 zero-copy stacked [18, ...] persistent weights.
                 w_qkv_all = persistent_empty((nl, QKV_OUT, HIDDEN), dtype=torch.bfloat16, device=device)
@@ -299,17 +281,12 @@ class ModelWeights:
                     )
 
                 stacked_llm = StackedLLMWeights(
-                    is_mxfp8=False,
                     norm1_all=norm1_all,
                     norm2_all=norm2_all,
                     w_qkv_all=w_qkv_all,
-                    s_qkv_all=None,
                     w_o_all=w_o_all,
-                    s_o_all=None,
                     w_gu_all=w_gu_all,
-                    s_gu_all=None,
                     w_down_all=w_down_all,
-                    s_down_all=None,
                 )
 
         vision_weights = None

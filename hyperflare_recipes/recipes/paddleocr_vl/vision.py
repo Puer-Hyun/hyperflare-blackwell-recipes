@@ -678,7 +678,7 @@ def _publish_batched(
     for k in range(MAX_BATCH):
         feat_end_k = tl.load(CuSeqlens + k + 1) // 4
         img_idx += tl.where((k < n_imgs) & (f >= feat_end_k), 1, 0)
-    if (img_idx >= n_imgs) | (tl.load(RowErrors + img_idx) != 0):
+    if (img_idx >= n_imgs) | (tl.load(RowErrors + img_idx, mask=img_idx < MAX_BATCH, other=1) != 0):
         return
     m_base = img_idx * 10
     feat_off = tl.load(ImgMeta + m_base + 6)
