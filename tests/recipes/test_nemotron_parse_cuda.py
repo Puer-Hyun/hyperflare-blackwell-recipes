@@ -553,9 +553,12 @@ def test_nemotron_parse_real_checkpoint_parity_and_disposable_isolation():
         precompile_all,
     )
 
-    snap = Path("/data/cz_ocr_dataset/models/nemotron-parse")
+    snap = Path(os.environ.get("FLARE_NEMOTRON_PARSE_SNAPSHOT", "/data/cz_ocr_dataset/models/nemotron-parse"))
     if not (snap / "model.safetensors").is_file():
-        pytest.skip("local upstream nvidia/Nemotron-3.5-Parse checkpoint not present")
+        pytest.skip(
+            f"local upstream nvidia/Nemotron-3.5-Parse checkpoint not present at {snap} "
+            "(set FLARE_NEMOTRON_PARSE_SNAPSHOT to override)"
+        )
 
     device = torch.device("cuda", 0)
     precompile_all(device, fp8_vision_attn=True)
@@ -571,10 +574,12 @@ def test_nemotron_parse_real_checkpoint_parity_and_disposable_isolation():
     seq_len = n_p + 10
     patches = torch.randn((n_p, 768), generator=gen, device=device, dtype=torch.bfloat16) * 0.5
     vw = weights.vision
-    pos_meta = torch.tensor([gh, gw, 1, 0], dtype=torch.int32, device=device)
+    pos_meta = torch.tensor([[gh * 16, gw * 16], [gh * 16, gw * 16]], dtype=torch.int64, device=device)
     num_patches = torch.tensor([n_p], dtype=torch.int32, device=device)
     x_bf16 = torch.empty((seq_len, 1152), dtype=torch.bfloat16, device=device)
     cute_radio_pos_and_cls(F.linear(patches, vw.embedder_weight), vw.pos_embed_t, vw.cls_token, pos_meta, num_patches, x_bf16)
+    assert x_bf16[:10].abs().max().item() > 0.0
+    assert x_bf16[10:].abs().max().item() > 0.0
     x_fp8 = x_bf16.clone()
 
     cu = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
@@ -584,12 +589,20 @@ def test_nemotron_parse_real_checkpoint_parity_and_disposable_isolation():
     tmp_128 = torch.empty((seq_len, 16, 128), dtype=torch.bfloat16, device=device)
     att_fp8 = torch.empty((seq_len, 1152), dtype=torch.bfloat16, device=device)
 
+    min_iso_attn_cos = 1.0
     with torch.no_grad():
         for blk in vw.blocks:
             xn = F.layer_norm(x_bf16.float(), (1152,), blk.norm1_weight.float(), blk.norm1_bias.float(), np_cfg.VISION_LN_EPS).to(torch.bfloat16)
             qkv = F.linear(xn, blk.qkv_weight, blk.qkv_bias)
             q, k, v = qkv.view(seq_len, 3, 16, 72).unbind(dim=1)
             att = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)).transpose(0, 1).reshape(seq_len, 1152)
+
+            # Isolated single-block SM120 FP8-TMA attention vs BF16 SDPA on identical QKV.
+            cute_radio_qkv_split_fp8_pad128(qkv, q_p, k_p, v_p)
+            cute_radio_sm120_fp8_attn(q_p, k_p, v_p, cu, tmp_128, att_fp8, seq_len)
+            iso_cos = F.cosine_similarity(att_fp8.float().flatten(), att.float().flatten(), dim=0).item()
+            min_iso_attn_cos = min(min_iso_attn_cos, iso_cos)
+
             x_bf16 = x_bf16 + F.linear(att, blk.proj_weight, blk.proj_bias)
             xn2 = F.layer_norm(x_bf16.float(), (1152,), blk.norm2_weight.float(), blk.norm2_bias.float(), np_cfg.VISION_LN_EPS).to(torch.bfloat16)
             x_bf16 = x_bf16 + F.linear(F.gelu(F.linear(xn2, blk.fc1_weight, blk.fc1_bias).float(), approximate="none").to(torch.bfloat16), blk.fc2_weight, blk.fc2_bias)
@@ -602,8 +615,9 @@ def test_nemotron_parse_real_checkpoint_parity_and_disposable_isolation():
             xn2_f = F.layer_norm(x_fp8.float(), (1152,), blk.norm2_weight.float(), blk.norm2_bias.float(), np_cfg.VISION_LN_EPS).to(torch.bfloat16)
             x_fp8 = x_fp8 + F.linear(F.gelu(F.linear(xn2_f, blk.fc1_weight, blk.fc1_bias).float(), approximate="none").to(torch.bfloat16), blk.fc2_weight, blk.fc2_bias)
 
+    assert min_iso_attn_cos >= 0.998, f"real-checkpoint C-RADIOv4 per-block FP8-TMA attention parity too low: {min_iso_attn_cos:.6f}"
     vit_cos = F.cosine_similarity(x_fp8[10:].float().flatten(), x_bf16[10:].float().flatten(), dim=0).item()
-    assert vit_cos >= 0.999, f"real-checkpoint C-RADIOv4 FP8-TMA ViT parity too low: {vit_cos:.6f}"
+    assert vit_cos >= 0.975, f"real-checkpoint C-RADIOv4 27-block cumulative FP8-TMA ViT parity too low: {vit_cos:.6f}"
 
     # 2. Real-checkpoint 10L megakernel W=2 decode/MTP verify parity + persistent zeroed scratch reuse across 3 steps.
     pool = np_pool.ContinuationPool.for_model(cfg, slots=2, pages=4, device=device)

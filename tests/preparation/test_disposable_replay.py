@@ -2114,11 +2114,16 @@ def test_active_staging_nemotron_parse_vision_and_speculative_query_lengths():
         "vision_position_ids": torch.zeros((2, 2), dtype=torch.int64),
     }
     seen_spec_qlens: list[int] = []
+    seen_packed_spec_qlens: list[int] = []
     seen_vision: list[tuple[int, int, int, list[list[int]]]] = []
 
     class _SpecGraph:
         def replay(self) -> None:
             seen_spec_qlens.append(int(buffers["query_lengths"][0].item()))
+
+    class _PackedSpecGraph:
+        def replay(self) -> None:
+            seen_packed_spec_qlens.append(int(buffers["query_lengths"][0].item()))
 
     class _VisionGraph:
         def replay(self) -> None:
@@ -2133,12 +2138,23 @@ def test_active_staging_nemotron_parse_vision_and_speculative_query_lengths():
 
     prepared = SimpleNamespace(
         max_active=2,
-        serving_graphs={"speculative2x2": _SpecGraph(), "vision1024": _VisionGraph()},
+        serving_graphs={
+            "speculative2x2": _SpecGraph(),
+            "speculative2x8p4": _PackedSpecGraph(),
+            "vision1024": _VisionGraph(),
+        },
         signatures={
             "speculative2x2": SimpleNamespace(
                 kind="speculative",
                 batch_capacity=2,
                 token_capacity=2,
+                inputs=("live_rows", "row_slot_ids", "query_lengths", "sample_enabled"),
+            ),
+            "speculative2x8p4": SimpleNamespace(
+                kind="speculative",
+                batch_capacity=2,
+                token_capacity=8,
+                packed_token_capacity=4,
                 inputs=("live_rows", "row_slot_ids", "query_lengths", "sample_enabled"),
             ),
             "vision1024": SimpleNamespace(
@@ -2167,8 +2183,9 @@ def test_active_staging_nemotron_parse_vision_and_speculative_query_lengths():
         query_allocation=query,
         memset_fn=memset_cpu,
     )
-    assert len(report.graphs) == 2
+    assert len(report.graphs) == 3
     assert seen_spec_qlens and all(q == 2 for q in seen_spec_qlens)
+    assert seen_packed_spec_qlens and all(q == 4 for q in seen_packed_spec_qlens)
     assert seen_vision and all(
         row == (16, 5, 26, [[64, 64], [64, 64]]) for row in seen_vision
     )

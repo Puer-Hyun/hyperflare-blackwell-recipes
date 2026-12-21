@@ -187,6 +187,9 @@ def prepare(
         fp8_vision_attn=fp8_vit_attn,
         kv_dtype=kv_dtype,
     )
+    effective_mtp = model_config.has_mtp
+    if config.mtp_only and not effective_mtp:
+        raise ValueError("mtp_only requires a Nemotron-3.5-Parse checkpoint with num_extra_heads >= 1")
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
 
@@ -195,14 +198,14 @@ def prepare(
 
     with core_storage.transient():
         weights = ModelWeights.load(
-            manifest, model_config, device, vision=config.vision, mtp=config.mtp, progress=progress
+            manifest, model_config, device, vision=config.vision, mtp=effective_mtp, progress=progress
         )
     release_unused()
 
     slots = config.request_capacity
     blocks = config.context // PAGE_TOKENS
     patches = PATCH_CAPACITIES if config.vision else ()
-    shapes = config.speculative_shapes
+    shapes = config.speculative_shapes if effective_mtp else ()
     decode_tokens = max((b * w for b, w in shapes), default=slots)
 
     layout = continuation_layout(model_config)
@@ -245,7 +248,7 @@ def prepare(
                     "text": model_config.text,
                     "vision": model_config.vision if config.vision else None,
                     "headers": [s.header_sha256 for s in manifest.shards],
-                    "mtp": config.mtp,
+                    "mtp": effective_mtp,
                     "online_mxfp8": llm_mxfp8,
                     "mxfp8_vision": vit_mxfp8,
                     "mxfp8_head": head_mxfp8,
@@ -326,7 +329,7 @@ def prepare(
             "coordinator": None,
         }
         speculation = None
-        if config.mtp:
+        if effective_mtp:
             speculation = SimpleNamespace(
                 weights=weights,
                 pool=pool,
@@ -349,7 +352,7 @@ def prepare(
     forwards, signatures = {}, {}
     prefills = prefill_capacities(config.prefill_chunk_size)
     batches = batch_capacities(config.max_active)
-    modes = serving_modes(config.mtp, config.mtp_only)
+    modes = serving_modes(effective_mtp, config.mtp_only)
 
     # Dedicated per-(batch, width) scratch tensors for T = B * W <= MEGAKERNEL_SERVE_MAX_TOKENS
     megakernel_scratches: dict[tuple[int, int], torch.Tensor] = {}
@@ -385,7 +388,7 @@ def prepare(
             )
 
         for enabled in modes:
-            suffix = "-no-mtp" if config.mtp and not enabled else ""
+            suffix = "-no-mtp" if effective_mtp and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
 
             # Prefill + terminal prefill graphs
@@ -635,10 +638,10 @@ def prepare(
             vocabulary=vocabulary,
             image_slots=config.image_concurrency if config.vision else 0,
             patch_capacities=patches,
-            mtp=config.mtp,
+            mtp=effective_mtp,
         ),
     )
-    if config.mtp:
+    if effective_mtp:
         server_config.update(
             speculative_widths=config.speculative_widths,
             speculative_fixed_width=config.speculative_fixed_width,

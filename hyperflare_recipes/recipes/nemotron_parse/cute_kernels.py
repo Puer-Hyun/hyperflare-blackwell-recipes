@@ -49,8 +49,9 @@ _INV_SQRT_2 = 0.7071067811865475
 _LOG2_E = 1.4426950408889634
 
 # Static E4M3 scales for C-RADIOv4-SO400M ViT Q/K/V activations calibrated on real
-# document OCR pages (observed global max |Q|=6.53, |K|=12.94, |V|=4.25 across all
-# 27 blocks including CLS/register tokens; saturation limits: |Q|,|K|<=224.0, |V|<=112.0).
+# HF-preprocessed OmniDocBench pages + extreme checkerboard (observed global max
+# |Q|=19.38, |K|=18.75, |V|=10.75 across all 27 blocks including CLS/register tokens;
+# saturation limits: |Q|,|K|<=224.0 (>11x headroom), |V|<=112.0 (>10x headroom)).
 RADIO_FP8_QK_SCALE = 2.0
 RADIO_FP8_V_SCALE = 4.0
 
@@ -334,11 +335,25 @@ def _get_radio_add_pos_and_cls(device: torch.device):
         return compiled
 
 
+def _validate_pos_meta(pos_meta: torch.Tensor) -> torch.Tensor:
+    if pos_meta.dtype != torch.int64:
+        raise TypeError(f"pos_meta must have dtype torch.int64, got {pos_meta.dtype}")
+    if pos_meta.numel() != 4:
+        raise ValueError(
+            f"pos_meta must contain exactly 4 int64 pixel bounds ([[H_pad, W_pad], [content_h, content_w]]), "
+            f"got shape {tuple(pos_meta.shape)}"
+        )
+    if not pos_meta.is_contiguous():
+        raise ValueError("pos_meta must be contiguous")
+    return pos_meta.reshape(4)
+
+
 @torch.library.custom_op("flare_nemo::radio_pos_filters", mutates_args=("fy", "fx"))
 def _op_radio_pos_filters(pos_meta: torch.Tensor, fy: torch.Tensor, fx: torch.Tensor) -> None:
+    meta = _validate_pos_meta(pos_meta)
     run_compiled(
-        _get_radio_pos_filters(pos_meta.device),
-        (_ptr(pos_meta, Int64, 8), _ptr(fy, Float32, 16), _ptr(fx, Float32, 16), current_cuda_stream()),
+        _get_radio_pos_filters(meta.device),
+        (_ptr(meta, Int64, 8), _ptr(fy, Float32, 16), _ptr(fx, Float32, 16), current_cuda_stream()),
     )
 
 
@@ -356,13 +371,14 @@ def _op_radio_add_pos_cls(
     num_patches: torch.Tensor,
     hidden_out: torch.Tensor,
 ) -> None:
+    meta = _validate_pos_meta(pos_meta)
     run_compiled(
         _get_radio_add_pos_and_cls(patches_emb.device),
         (
             _ptr(patches_emb, BFloat16),
             _ptr(pos_2d, BFloat16),
             _ptr(cls_token, BFloat16),
-            _ptr(pos_meta, Int64, 8),
+            _ptr(meta, Int64, 8),
             _ptr(num_patches, Int32, 4),
             _ptr(hidden_out, BFloat16),
             Int32(hidden_out.shape[0]),
@@ -385,16 +401,17 @@ def cute_radio_pos_and_cls(
     hidden_out: torch.Tensor,         # [cap + 10, 1152] BF16
 ) -> None:
     """100% static CUDA-graph content-normalized 2D pos_embed + 10 CLS token prepend."""
+    meta = _validate_pos_meta(pos_meta)
     dev = patches_emb.device
     fy = torch.empty((128, 128), dtype=torch.float32, device=dev)
     fx = torch.empty((104, 128), dtype=torch.float32, device=dev)
-    _op_radio_pos_filters(pos_meta.reshape(4), fy, fx)
+    _op_radio_pos_filters(meta, fy, fx)
     # pos_embed_128x128 is stored pre-transposed as [128, 1152, 128] FP32 for 2 fast static GEMMs!
     # Step A: [128*1152, 128] @ fx.T [128, 104] -> [128, 1152, 104]
     tmp = torch.matmul(pos_embed_128x128.reshape(128 * 1152, 128), fx.t()).view(128, 1152 * 104)
     # Step B: fy [128, 128] @ [128, 1152*104] -> [128, 1152, 104] -> permute(0, 2, 1) -> [128, 104, 1152] BF16
     pos_2d = torch.matmul(fy, tmp).view(128, 1152, 104).permute(0, 2, 1).contiguous().to(torch.bfloat16)
-    _op_radio_add_pos_cls(patches_emb, pos_2d, cls_token, pos_meta.reshape(4), num_patches, hidden_out)
+    _op_radio_add_pos_cls(patches_emb, pos_2d, cls_token, meta, num_patches, hidden_out)
 
 
 # ---------------------------------------------------------------------------
@@ -830,26 +847,47 @@ class _RadioQkvSplit:
 
 
 class _RadioAttnUnpad72:
-    """Slices `[N, 16, 128]` BF16 FMHA output back to contiguous `[N, 1152]` (`[N, 16, 72]`) BF16."""
+    """Slices `[N, 16, 128]` BF16 FMHA output back to contiguous `[N, 1152]` (`[N, 16, 72]`) BF16.
+
+    Zeroes inactive tail rows (`row >= cu_seqlens[1]`) directly without per-block buffer memsets.
+    """
 
     @cute.jit
-    def __call__(self, attn_128: cute.Pointer, out_72: cute.Pointer, num_rows: Int32, stream: cuda.CUstream):
-        self.kernel(attn_128, out_72, num_rows).launch(
+    def __call__(
+        self,
+        attn_128: cute.Pointer,
+        cu_seqlens: cute.Pointer,
+        out_72: cute.Pointer,
+        num_rows: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(attn_128, cu_seqlens, out_72, num_rows).launch(
             grid=(num_rows, 1, 1), block=(160, 1, 1), stream=stream, use_pdl=True
         )
 
     @cute.kernel
-    def kernel(self, attn_128: cute.Pointer, out_72: cute.Pointer, num_rows: Int32):
+    def kernel(
+        self,
+        attn_128: cute.Pointer,
+        cu_seqlens: cute.Pointer,
+        out_72: cute.Pointer,
+        num_rows: Int32,
+    ):
         cute.arch.griddepcontrol_wait()
         row, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         if tid < Int32(144):
-            head = tid // Int32(9)
-            sub = tid - head * Int32(9)
-            src_addr = Int64(attn_128.toint()) + (Int64(row) * Int64(16 * 128) + Int64(head * Int32(128) + sub * Int32(8))) * Int64(2)
+            cu_t = cute.make_tensor(cu_seqlens, cute.make_layout((2,), stride=(1,)))
+            valid_rows = cu_t[Int32(1)]
             dst_addr = Int64(out_72.toint()) + Int64(row) * Int64(1152 * 2) + Int64(tid * 16)
-            a0, a1, a2, a3 = ld_global_v4_u32(src_addr)
-            st_global_v4_u32(dst_addr, a0, a1, a2, a3)
+            if row < valid_rows:
+                head = tid // Int32(9)
+                sub = tid - head * Int32(9)
+                src_addr = Int64(attn_128.toint()) + (Int64(row) * Int64(16 * 128) + Int64(head * Int32(128) + sub * Int32(8))) * Int64(2)
+                a0, a1, a2, a3 = ld_global_v4_u32(src_addr)
+                st_global_v4_u32(dst_addr, a0, a1, a2, a3)
+            else:
+                st_global_v4_u32(dst_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
         cute.arch.griddepcontrol_launch_dependents()
 
 
@@ -889,10 +927,11 @@ def _get_radio_attn_unpad72(device: torch.device):
                 compiled = b12x_compile(
                     _RadioAttnUnpad72(),
                     _dummy_ptr(BFloat16, 16),
+                    _dummy_ptr(Int32, 4),
                     _dummy_ptr(BFloat16, 16),
                     Int32(16),
                     current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("nemo.radio_unpad72", 1, key),
+                    compile_spec=KernelCompileSpec.from_key("nemo.radio_unpad72", 2, key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -972,7 +1011,6 @@ def _op_radio_sm120_fp8_attn(
     sm_scale = (1.0 / math.sqrt(72.0)) / (RADIO_FP8_QK_SCALE * RADIO_FP8_QK_SCALE)
     v_scale = 1.0 / RADIO_FP8_V_SCALE
     cu_i32 = cu_seqlens.to(torch.int32)
-    tmp_128.zero_()
     kernel_fn = _get_radio_sm120_fp8_attn(q_fp8.device)
     kernel_fn(
         q_fp8,
@@ -993,7 +1031,13 @@ def _op_radio_sm120_fp8_attn(
     )
     run_compiled(
         _get_radio_attn_unpad72(q_fp8.device),
-        (_ptr(tmp_128, BFloat16), _ptr(out_1152, BFloat16), Int32(q_fp8.shape[0]), current_cuda_stream()),
+        (
+            _ptr(tmp_128, BFloat16),
+            _ptr(cu_i32, Int32, 4),
+            _ptr(out_1152, BFloat16),
+            Int32(q_fp8.shape[0]),
+            current_cuda_stream(),
+        ),
     )
 
 

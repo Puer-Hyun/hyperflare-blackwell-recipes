@@ -1240,8 +1240,12 @@ def _stage_active_graph_workload(
                 submission_sequence=2,
             )
             _run_bootstrap(prefill_graph)
+        packed_cap = int(getattr(sig, "packed_token_capacity", 0) or 0)
+        spec_limit = max(int(getattr(sig, "token_capacity", 1)), 1)
+        if packed_cap > 0:
+            spec_limit = min(spec_limit, packed_cap)
         spec_query_length = (
-            max(int(getattr(sig, "token_capacity", 1)), 1)
+            spec_limit
             if kind == "speculative" and "query_lengths" in (getattr(sig, "inputs", ()) or ())
             else 0
         )

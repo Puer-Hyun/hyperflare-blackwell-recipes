@@ -348,7 +348,7 @@ def test_nemotron_parse_fp8_vit_guard_and_template_parts(monkeypatch):
     import types
     from hyperflare_recipes.recipes.nemotron_parse import cute_kernels as np_ck
 
-    # Calibrated static scales preserve >15x Q/K headroom and >25x V headroom over C-RADIOv4 amax.
+    # Calibrated static scales preserve >11x Q/K headroom and >10x V headroom over C-RADIOv4 amax.
     assert np_ck.RADIO_FP8_QK_SCALE == 2.0
     assert np_ck.RADIO_FP8_V_SCALE == 4.0
 
@@ -378,3 +378,25 @@ def test_nemotron_parse_fp8_vit_guard_and_template_parts(monkeypatch):
     template_text = template_path.read_text(encoding="utf-8")
     assert "part['type'] in ['image', 'image_url']" in template_text
     assert "part['image_index'] is defined" in template_text
+
+    # pos_meta validation rejects non-int64, wrong numel, and non-contiguous tensors.
+    dummy = torch.zeros(1)
+    with pytest.raises(TypeError, match="torch.int64"):
+        np_ck.cute_radio_pos_and_cls(dummy, dummy, dummy, torch.zeros(4, dtype=torch.int32), dummy, dummy)
+    with pytest.raises(ValueError, match="exactly 4"):
+        np_ck.cute_radio_pos_and_cls(dummy, dummy, dummy, torch.zeros(2, dtype=torch.int64), dummy, dummy)
+    with pytest.raises(ValueError, match="contiguous"):
+        np_ck.cute_radio_pos_and_cls(dummy, dummy, dummy, torch.zeros((2, 4), dtype=torch.int64)[:, ::2], dummy, dummy)
+
+    # Config matcher handles nested self_attention_kv_heads and explicit JSON null fields cleanly.
+    nested_kv = _sample_nemotron_parse_raw_config()
+    nested_kv["num_key_value_heads"] = None
+    nested_kv["self_attention_kv_heads"] = None
+    nested_kv["decoder"].pop("decoder_kv_heads", None)
+    nested_kv["decoder"]["self_attention_kv_heads"] = 8
+    assert np_config.matches_nemotron_parse_config(nested_kv)
+
+    null_fields = _sample_nemotron_parse_raw_config()
+    null_fields["hidden_size"] = None
+    null_fields["decoder"]["d_model"] = None
+    assert not np_config.matches_nemotron_parse_config(null_fields)

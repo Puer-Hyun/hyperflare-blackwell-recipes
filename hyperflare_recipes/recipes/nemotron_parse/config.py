@@ -61,6 +61,17 @@ MAX_IMAGES = 1
 SUPPORTED_KV_DTYPES = ("bfloat16", "float8_e4m3fn")
 
 
+def _pick_int(*values: object) -> int:
+    for value in values:
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
 def matches_nemotron_parse_config(raw: Mapping[str, object]) -> bool:
     """Identify Nemotron-3.5-Parse / RadioMBartPrefixForCausalLM decoder-only checkpoints."""
     if not isinstance(raw, Mapping):
@@ -71,13 +82,19 @@ def matches_nemotron_parse_config(raw: Mapping[str, object]) -> bool:
         a in archs for a in ("RadioMBartPrefixForCausalLM", "NemotronParseForConditionalGeneration")
     ):
         return False
-    dec = raw.get("decoder") or {}
-    layers = int(raw.get("num_hidden_layers", dec.get("decoder_layers", 0)))
-    hidden = int(raw.get("hidden_size", dec.get("d_model", 0)))
-    q_heads = int(raw.get("num_attention_heads", dec.get("decoder_attention_heads", 0)))
-    kv_heads = int(raw.get("num_key_value_heads", raw.get("self_attention_kv_heads", dec.get("decoder_kv_heads", 0))))
-    ffn = int(raw.get("intermediate_size", dec.get("decoder_ffn_dim", 0)))
-    vocab = int(raw.get("vocab_size", dec.get("vocab_size", 0)))
+    dec_raw = raw.get("decoder")
+    dec = dec_raw if isinstance(dec_raw, Mapping) else {}
+    layers = _pick_int(raw.get("num_hidden_layers"), dec.get("decoder_layers"))
+    hidden = _pick_int(raw.get("hidden_size"), dec.get("d_model"))
+    q_heads = _pick_int(raw.get("num_attention_heads"), dec.get("decoder_attention_heads"))
+    kv_heads = _pick_int(
+        raw.get("num_key_value_heads"),
+        raw.get("self_attention_kv_heads"),
+        dec.get("decoder_kv_heads"),
+        dec.get("self_attention_kv_heads"),
+    )
+    ffn = _pick_int(raw.get("intermediate_size"), dec.get("decoder_ffn_dim"))
+    vocab = _pick_int(raw.get("vocab_size"), dec.get("vocab_size"))
     return (
         not bool(raw.get("is_encoder_decoder", False))
         and layers == NUM_LAYERS
