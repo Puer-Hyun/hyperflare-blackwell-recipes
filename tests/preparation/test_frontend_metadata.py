@@ -34,11 +34,11 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     qwen35 = recipe.name == "qwen35_dense"
     qwen35_08b = recipe.name == "qwen35_08b"
     top_p = (
-        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "mistral5", "qwen35_08b") else
+        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "mistral5", "qwen35_08b", "dots_ocr") else
         .99 if recipe.name in ("ergo", "ergo_parallax") else .95
     )
     expected = dict(
-        seed=0, temperature=1., top_p=top_p,
+        seed=0, temperature=.1 if recipe.name == "dots_ocr" else 1., top_p=top_p,
         top_k=20 if (qwen or qwen35 or qwen35_08b) else 64 if recipe.name == "gemma4" else -1,
         min_p=.005 if recipe.name == "mistral5" else 0.,
         repetition_penalty=1.,
