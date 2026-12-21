@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 from typing import Any
 
@@ -119,315 +120,7 @@ def _ld_global_nc_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
 
 
 # ---------------------------------------------------------------------------
-# 1. Vision Patch Frame-0 Extract ([P, 1176] FP32 -> [P, 588] BF16) + 2D RoPE [P, 36]
-# ---------------------------------------------------------------------------
-class _PaddleVisionPatchAndRope2D:
-    """1 CTA = 1 patch (256 threads). Extracts temporal=0 RGB 14x14 patches + computes 2D RoPE (18H + 18W)."""
-
-    @cute.jit
-    def __call__(
-        self,
-        pixels_1176: cute.Pointer,
-        positions: cute.Pointer,
-        inv_freq: cute.Pointer,
-        out_588: cute.Pointer,
-        cos_out: cute.Pointer,
-        sin_out: cute.Pointer,
-        num_patches: Int32,
-        stream: cuda.CUstream,
-    ):
-        self.kernel(
-            pixels_1176, positions, inv_freq, out_588, cos_out, sin_out, num_patches
-        ).launch(grid=(num_patches, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=True)
-
-    @cute.kernel
-    def kernel(
-        self,
-        pixels_1176: cute.Pointer,
-        positions: cute.Pointer,
-        inv_freq: cute.Pointer,
-        out_588: cute.Pointer,
-        cos_out: cute.Pointer,
-        sin_out: cute.Pointer,
-        num_patches: Int32,
-    ):
-        cute.arch.griddepcontrol_wait()
-        row, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-
-        in_row_base = Int64(pixels_1176.toint()) + Int64(row) * Int64(1176 * 4)
-        out_row_base = Int64(out_588.toint()) + Int64(row) * Int64(588 * 2)
-        for step in cutlass.range_constexpr(2):
-            pair_idx = tid + Int32(step * 256)
-            if pair_idx < Int32(294):
-                elem0 = pair_idx * Int32(2)
-                ch = elem0 // Int32(196)
-                hw = elem0 - ch * Int32(196)
-                src_off = Int64((ch * Int32(392) + hw) * Int32(4))
-                f0 = ld_global_nc_f32(in_row_base + src_off)
-                f1 = ld_global_nc_f32(in_row_base + src_off + Int64(4))
-                st_global_u32(out_row_base + Int64(pair_idx * 4), _pack_f32x2_to_bf16x2_exact(f0, f1))
-
-        # 2D Axial RoPE cos/sin [row, 36] FP32 (0..17 = H axis, 18..35 = W axis).
-        if tid < Int32(36):
-            axis = Int32(0) if tid < Int32(18) else Int32(1)
-            freq_idx = tid if tid < Int32(18) else tid - Int32(18)
-            pos_val = Float32(
-                _ld_global_nc_i64(Int64(positions.toint()) + (Int64(row) * Int64(2) + Int64(axis)) * Int64(8))
-            )
-            freq = ld_global_nc_f32(Int64(inv_freq.toint()) + Int64(freq_idx * 4))
-            angle = pos_val * freq
-            dst = Int64(row) * Int64(36) + Int64(tid)
-            cos_out[dst] = cute.math.cos(angle)
-            sin_out[dst] = cute.math.sin(angle)
-
-        cute.arch.sync_threads()
-        cute.arch.griddepcontrol_launch_dependents()
-
-
-def _get_vision_patch_rope(device: torch.device):
-    key = ("paddle_vision_patch_rope2d_v1", torch.cuda.get_device_capability(device))
-    with _LOCK:
-        compiled = _CACHE.get(key)
-        if compiled is None:
-            with torch.cuda.device(device):
-                compiled = b12x_compile(
-                    _PaddleVisionPatchAndRope2D(),
-                    _dummy_ptr(Float32, 16),
-                    _dummy_ptr(Int64, 16),
-                    _dummy_ptr(Float32, 16),
-                    _dummy_ptr(BFloat16, 16),
-                    _dummy_ptr(Float32, 16),
-                    _dummy_ptr(Float32, 16),
-                    Int32(1),
-                    current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("paddle.vision_patch_rope2d", 1, key),
-                )
-            _CACHE[key] = compiled
-        return compiled
-
-
-@torch.library.custom_op("flare_paddle::vision_patch_rope2d", mutates_args=("out_588", "cos_out", "sin_out"))
-def _op_vision_patch_rope2d(
-    pixels_1176: torch.Tensor,
-    positions: torch.Tensor,
-    inv_freq: torch.Tensor,
-    out_588: torch.Tensor,
-    cos_out: torch.Tensor,
-    sin_out: torch.Tensor,
-) -> None:
-    compiled = _get_vision_patch_rope(pixels_1176.device)
-    with torch.cuda.device(pixels_1176.device):
-        run_compiled(
-            compiled,
-            (
-                _ptr(pixels_1176, Float32, 16),
-                _ptr(positions, Int64, 16),
-                _ptr(inv_freq, Float32, 16),
-                _ptr(out_588, BFloat16, 16),
-                _ptr(cos_out, Float32, 16),
-                _ptr(sin_out, Float32, 16),
-                Int32(pixels_1176.shape[0]),
-                current_cuda_stream(),
-            ),
-        )
-
-
-@_op_vision_patch_rope2d.register_fake
-def _fake_vision_patch_rope2d(pixels_1176, positions, inv_freq, out_588, cos_out, sin_out) -> None:
-    pass
-
-
-def cute_paddle_vision_patch_extract(
-    pixels_1176: torch.Tensor,
-    positions: torch.Tensor,
-    inv_freq: torch.Tensor,
-    out_588: torch.Tensor,
-    cos_out: torch.Tensor,
-    sin_out: torch.Tensor,
-) -> None:
-    _op_vision_patch_rope2d(pixels_1176, positions, inv_freq, out_588, cos_out, sin_out)
-
-
-# ---------------------------------------------------------------------------
-# 2. Vision 27x27 Bilinear PosEmbed Add (align_corners=False, border clamp, H=1152)
-# ---------------------------------------------------------------------------
-class _PaddleVisionPosAdd1152:
-    """1 CTA = 1 patch (block=160, active tid < 144 -> 144 * 8 = 1152 BF16).
-
-    Recovers exact `(grid_h, grid_w) = positions[num_patches - 1] + 1` on GPU (valid for
-    Helios PatchMerge 2x2 block-major order where the last patch is always `(H-1, W-1)`),
-    then performs exact `F.interpolate(mode='bilinear', align_corners=False)` into `pos_embed[27, 27, 1152]`.
-    """
-
-    @cute.jit
-    def __call__(
-        self,
-        hidden: cute.Pointer,
-        pos_embed: cute.Pointer,
-        positions: cute.Pointer,
-        num_patches_ptr: cute.Pointer,
-        cap: Int32,
-        stream: cuda.CUstream,
-    ):
-        self.kernel(hidden, pos_embed, positions, num_patches_ptr, cap).launch(
-            grid=(cap, 1, 1), block=(160, 1, 1), stream=stream, use_pdl=True
-        )
-
-    @cute.kernel
-    def kernel(
-        self,
-        hidden: cute.Pointer,
-        pos_embed: cute.Pointer,
-        positions: cute.Pointer,
-        num_patches_ptr: cute.Pointer,
-        cap: Int32,
-    ):
-        cute.arch.griddepcontrol_wait()
-        row, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        n_live = _ld_global_nc_i32(Int64(num_patches_ptr.toint()))
-
-        if (row < n_live) and (tid < Int32(144)):
-            pos_base = Int64(positions.toint())
-            last = Int64(n_live - Int32(1))
-            grid_h = Float32(_ld_global_nc_i64(pos_base + last * Int64(16)) + Int64(1))
-            grid_w = Float32(_ld_global_nc_i64(pos_base + last * Int64(16) + Int64(8)) + Int64(1))
-
-            r = Float32(_ld_global_nc_i64(pos_base + Int64(row) * Int64(16)))
-            c = Float32(_ld_global_nc_i64(pos_base + Int64(row) * Int64(16) + Int64(8)))
-
-            src_h = (r + Float32(0.5)) * (Float32(27.0) / grid_h) - Float32(0.5)
-            src_w = (c + Float32(0.5)) * (Float32(27.0) / grid_w) - Float32(0.5)
-            if src_h < Float32(0.0):
-                src_h = Float32(0.0)
-            if src_h > Float32(26.0):
-                src_h = Float32(26.0)
-            if src_w < Float32(0.0):
-                src_w = Float32(0.0)
-            if src_w > Float32(26.0):
-                src_w = Float32(26.0)
-
-            h0 = Int32(src_h)
-            w0 = Int32(src_w)
-            if h0 > Int32(26):
-                h0 = Int32(26)
-            if w0 > Int32(26):
-                w0 = Int32(26)
-            h1 = h0 + Int32(1)
-            if h1 > Int32(26):
-                h1 = Int32(26)
-            w1 = w0 + Int32(1)
-            if w1 > Int32(26):
-                w1 = Int32(26)
-
-            dh = src_h - Float32(h0)
-            dw = src_w - Float32(w0)
-            wh0 = Float32(1.0) - dh
-            ww0 = Float32(1.0) - dw
-
-            w00 = wh0 * ww0
-            w01 = wh0 * dw
-            w10 = dh * ww0
-            w11 = dh * dw
-
-            i00 = Int64(h0 * Int32(27) + w0)
-            i01 = Int64(h0 * Int32(27) + w1)
-            i10 = Int64(h1 * Int32(27) + w0)
-            i11 = Int64(h1 * Int32(27) + w1)
-
-            pe_base = Int64(pos_embed.toint())
-            col_bytes = Int64(tid * 16)
-            row_stride = Int64(1152 * 2)
-
-            acc = cute.make_rmem_tensor((8,), Float32)
-            for k in cutlass.range_constexpr(8):
-                acc[k] = Float32(0.0)
-
-            idxs = (i00, i01, i10, i11)
-            ws = (w00, w01, w10, w11)
-            for corner in cutlass.range_constexpr(4):
-                p0, p1, p2, p3 = ld_global_nc_v4_u32(pe_base + idxs[corner] * row_stride + col_bytes)
-                pp = (p0, p1, p2, p3)
-                pw = ws[corner]
-                for k in cutlass.range_constexpr(4):
-                    v0, v1 = _unpack_bf16x2_to_f32x2(pp[k])
-                    acc[2 * k] = acc[2 * k] + v0 * pw
-                    acc[2 * k + 1] = acc[2 * k + 1] + v1 * pw
-
-            h_addr = Int64(hidden.toint()) + Int64(row) * row_stride + col_bytes
-            h0_u, h1_u, h2_u, h3_u = ld_global_v4_u32(h_addr)
-            hp = (h0_u, h1_u, h2_u, h3_u)
-            out_p = cute.make_rmem_tensor((4,), Uint32)
-            for k in cutlass.range_constexpr(4):
-                a0, a1 = _unpack_bf16x2_to_f32x2(hp[k])
-                pe_bf16 = _pack_f32x2_to_bf16x2_exact(acc[2 * k], acc[2 * k + 1])
-                b0, b1 = _unpack_bf16x2_to_f32x2(pe_bf16)
-                out_p[k] = _pack_f32x2_to_bf16x2_exact(a0 + b0, a1 + b1)
-            st_global_v4_u32(h_addr, out_p[0], out_p[1], out_p[2], out_p[3])
-
-        cute.arch.sync_threads()
-        cute.arch.griddepcontrol_launch_dependents()
-
-
-def _get_vision_pos_add(device: torch.device):
-    key = ("paddle_vision_pos_add_1152_v1", torch.cuda.get_device_capability(device))
-    with _LOCK:
-        compiled = _CACHE.get(key)
-        if compiled is None:
-            with torch.cuda.device(device):
-                compiled = b12x_compile(
-                    _PaddleVisionPosAdd1152(),
-                    _dummy_ptr(BFloat16, 16),
-                    _dummy_ptr(BFloat16, 16),
-                    _dummy_ptr(Int64, 16),
-                    _dummy_ptr(Int32, 4),
-                    Int32(1),
-                    current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("paddle.vision_pos_add_1152", 1, key),
-                )
-            _CACHE[key] = compiled
-        return compiled
-
-
-@torch.library.custom_op("flare_paddle::vision_pos_add_1152", mutates_args=("hidden",))
-def _op_vision_pos_add(
-    hidden: torch.Tensor,
-    pos_embed: torch.Tensor,
-    positions: torch.Tensor,
-    num_patches: torch.Tensor,
-) -> None:
-    compiled = _get_vision_pos_add(hidden.device)
-    with torch.cuda.device(hidden.device):
-        run_compiled(
-            compiled,
-            (
-                _ptr(hidden, BFloat16, 16),
-                _ptr(pos_embed, BFloat16, 16),
-                _ptr(positions, Int64, 16),
-                _ptr(num_patches, Int32, 4),
-                Int32(hidden.shape[0]),
-                current_cuda_stream(),
-            ),
-        )
-
-
-@_op_vision_pos_add.register_fake
-def _fake_vision_pos_add(hidden, pos_embed, positions, num_patches) -> None:
-    pass
-
-
-def cute_paddle_vision_pos_add_1152(
-    hidden: torch.Tensor,
-    pos_embed: torch.Tensor,
-    positions: torch.Tensor,
-    num_patches: torch.Tensor,
-) -> None:
-    _op_vision_pos_add(hidden, pos_embed, positions, num_patches)
-
-
-# ---------------------------------------------------------------------------
-# 2b. Batched Vision 27x27 Bilinear PosEmbed Add (per-patch [r, c, grid_h, grid_w])
+# 1. Batched Vision 27x27 Bilinear PosEmbed Add (per-patch [r, c, grid_h, grid_w])
 # ---------------------------------------------------------------------------
 class _PaddleVisionPosAddBatched1152:
     """1 CTA = 1 patch (block=160, active tid < 144 -> 144 * 8 = 1152 BF16).
@@ -2398,7 +2091,7 @@ def cute_paddle_residual_rmsnorm_1024_mxfp8(
 class _PaddleVisionQKVRopeSplit72FP8Pad128:
     """1 CTA = 1 patch (block=128 = 4 warps x 4 heads = 16 heads).
     Lanes 0..17 compute exact FP32 bias + 2D Axial RoPE -> direct E4M3FN bytes [0..71].
-    Lanes 18..31 (14 lanes x 4 bytes = 56 bytes) zero-pad cols [72..127] in parallel!
+    Lanes 18..23 (6 lanes x 4 bytes = 24 bytes) zero-pad active-slice cols [72..95] in parallel.
     """
 
     def __init__(self, add_bias: bool):
@@ -2600,73 +2293,52 @@ def cute_paddle_vision_qkv_rope_split_72_fp8_pad128(
     _op_vision_qkv_rope_fp8_pad128(qkv, qkv_bias, cos, sin, q_out, k_out, v_out)
 
 
-# ---------------------------------------------------------------------------
-# 10. Vision Unpad [cap, 16, 128] BF16 -> [cap, 1152] BF16 (0-SMEM PDL)
-# ---------------------------------------------------------------------------
-class _PaddleVisionUnpad128To72:
-    @cute.jit
-    def __call__(self, src: cute.Pointer, dst: cute.Pointer, num_tokens: Int32, stream: cuda.CUstream):
-        self.kernel(src, dst, num_tokens).launch(
-            grid=(num_tokens, 1, 1), block=(128, 1, 1), stream=stream, use_pdl=True
+def validate_fp8_vision_attn_support(device: torch.device) -> None:
+    """Fail closed when SM120 FP8 active-slice vision FMHA is unavailable."""
+    cap = torch.cuda.get_device_capability(device)
+    if cap != (12, 0):
+        raise ValueError(
+            f"PaddleOCR-VL FP8 vision attention (*-fp8vit scopes) requires SM120 (12, 0), got SM{cap[0]}{cap[1]}; "
+            "use a BF16-attention vision scope such as bf16kv or bf16kv-bf16vit"
+        )
+    from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
+
+    if "valid_head_dim" not in inspect.signature(compile_sm120_fmha_fp8_ragged_kernel).parameters:
+        raise RuntimeError(
+            "PaddleOCR-VL FP8 vision attention (*-fp8vit scopes) requires FlashInfer "
+            "compile_sm120_fmha_fp8_ragged_kernel(..., valid_head_dim=72) support "
+            "(local-inference-lab/flashinfer#643); use a BF16-attention vision scope such as "
+            "bf16kv or bf16kv-bf16vit"
         )
 
-    @cute.kernel
-    def kernel(self, src: cute.Pointer, dst: cute.Pointer, num_tokens: Int32):
-        cute.arch.griddepcontrol_wait()
-        tok, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        warp = tid >> Int32(5)
-        lane = tid & Int32(31)
-        if lane < Int32(18):
-            s_row = Int64(src.toint()) + Int64(tok) * Int64(16 * 128 * 2)
-            d_row = Int64(dst.toint()) + Int64(tok) * Int64(1152 * 2)
-            lo = Int64(lane * 4)
-            hi = Int64(72 + lane * 4)
-            for h_i in cutlass.range_constexpr(4):
-                head = warp * Int32(4) + Int32(h_i)
-                sh = s_row + Int64(head * 128 * 2)
-                dh = d_row + Int64(head * 72 * 2)
-                st_global_u32(dh + lo, ld_global_u32(sh + lo))
-                st_global_u32(dh + hi, ld_global_u32(sh + hi))
-        cute.arch.sync_threads()
-        cute.arch.griddepcontrol_launch_dependents()
 
+def _get_vision_fp8_fmha(device: torch.device):
+    """Compile and cache the SM120 FP8 ragged active-slice D=72 vision FMHA kernel."""
+    from .config import VISION_HEAD_DIM, VISION_HEAD_DIM_PAD, VISION_HEADS
 
-def _get_vision_unpad_128_72(device: torch.device):
-    key = ("paddle_vision_unpad_128_72_v1", torch.cuda.get_device_capability(device))
+    validate_fp8_vision_attn_support(device)
+    key = ("paddle_vision_fp8_fmha_d72_v1", torch.cuda.get_device_capability(device))
     with _LOCK:
         compiled = _CACHE.get(key)
         if compiled is None:
+            from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
+
             with torch.cuda.device(device):
-                compiled = b12x_compile(
-                    _PaddleVisionUnpad128To72(),
-                    _dummy_ptr(BFloat16, 16),
-                    _dummy_ptr(BFloat16, 16),
-                    Int32(1),
-                    current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("paddle.vision_unpad_128_72", 1, key),
+                compiled = compile_sm120_fmha_fp8_ragged_kernel(
+                    in_dtype=torch.float8_e4m3fn,
+                    out_dtype=torch.bfloat16,
+                    num_qo_heads=VISION_HEADS,
+                    num_kv_heads=VISION_HEADS,
+                    head_dim=VISION_HEAD_DIM_PAD,
+                    is_causal=False,
+                    kv_tile=128,
+                    q_tile=128,
+                    device=device,
+                    balanced_scheduler=False,
+                    valid_head_dim=VISION_HEAD_DIM,
                 )
             _CACHE[key] = compiled
         return compiled
-
-
-@torch.library.custom_op("flare_paddle::vision_unpad_128_to_72", mutates_args=("dst",))
-def _op_vision_unpad_128_72(src: torch.Tensor, dst: torch.Tensor) -> None:
-    compiled = _get_vision_unpad_128_72(src.device)
-    with torch.cuda.device(src.device):
-        run_compiled(
-            compiled,
-            (_ptr(src, BFloat16, 16), _ptr(dst, BFloat16, 16), Int32(int(src.shape[0])), current_cuda_stream()),
-        )
-
-
-@_op_vision_unpad_128_72.register_fake
-def _fake_vision_unpad_128_72(src, dst) -> None:
-    pass
-
-
-def cute_paddle_vision_unpad_128_to_72(src: torch.Tensor, dst: torch.Tensor) -> None:
-    _op_vision_unpad_128_72(src, dst)
 
 
 # ---------------------------------------------------------------------------
@@ -3210,22 +2882,23 @@ def precompile_all(
     include_vision: bool = True,
     include_mxfp8_llm: bool = False,
     include_mxfp8_vision: bool = False,
+    include_fp8_vision_attn: bool = False,
     kv_fp8: bool = False,
     eps: float = 1e-5,
     vision_eps: float = 1e-6,
 ) -> None:
     """Warm all PaddleOCR-VL CuTe-DSL kernel variants before CUDA graph capture."""
     if include_vision:
-        _get_vision_patch_rope(device)
-        _get_vision_pos_add(device)
         _get_vision_pos_add_batched(device)
         if include_mxfp8_vision:
             _get_vision_res_ln(device, False, False, True, vision_eps)
             _get_vision_res_ln(device, True, False, True, vision_eps)
             _get_vision_res_ln(device, True, True, True, vision_eps)
-            _get_vision_qkv_rope(device, True)
-            _get_vision_qkv_rope_fp8_pad128(device, True)
-            _get_vision_unpad_128_72(device)
+            if include_fp8_vision_attn:
+                _get_vision_qkv_rope_fp8_pad128(device, True)
+                _get_vision_fp8_fmha(device)
+            else:
+                _get_vision_qkv_rope(device, True)
             _get_vision_gelu_mxfp8(device, True)
             _get_post_vit_double_ln(device, True)
             _get_post_vit_double_ln_mxfp8(device, True)
@@ -3240,7 +2913,8 @@ def precompile_all(
     for is_3d in (False, True):
         _get_llm_qkv_mrope(device, is_3d, kv_fp8, False)
     if kv_fp8:
-        _get_llm_qkv_mrope(device, True, True, True)
+        for is_3d in (False, True):
+            _get_llm_qkv_mrope(device, is_3d, True, True)
     if include_mxfp8_llm:
         _get_residual_rmsnorm_mxfp8(device, False, eps)
         _get_residual_rmsnorm_mxfp8(device, True, eps)

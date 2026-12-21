@@ -13,7 +13,9 @@ from tokenizers import Tokenizer
 
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
-from ignition.preparation.frontend import prepare_frontend, verified_file_asset, verified_text_asset
+from ignition.preparation.frontend import prepare_frontend
+
+from hyperflare_recipes.components.frontend_assets import verified_file_asset, verified_text_asset
 
 from .config import (
     BOS_TOKEN_ID,
@@ -118,8 +120,12 @@ def runtime_assets(snapshot: Path) -> dict[str, dict[str, str]]:
         raise ValueError("paddleocr_vl chat_template.jinja missing <|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>")
     patched = raw_template.replace(wrapped, "<|IMAGE_PLACEHOLDER|>", 1)
     if "{%- mark" not in patched:
-        patched = patched.replace('{{ "\\n" -}}', '{{ "\\n" -}}{%- mark -%}', 1)
-        patched = patched.replace("{{ eos_token -}}", "{{ eos_token -}}{%- mark -%}", 1)
+        for anchor in ('{{ "\\n" -}}', "{{ eos_token -}}"):
+            if anchor not in patched:
+                raise ValueError(
+                    f"paddleocr_vl chat_template.jinja missing expected marker anchor {anchor!r}"
+                )
+            patched = patched.replace(anchor, f"{anchor}{{%- mark -%}}", 1)
     return {
         "tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
         "chat_template": verified_text_asset(patched),

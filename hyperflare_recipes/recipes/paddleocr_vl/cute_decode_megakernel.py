@@ -5,14 +5,15 @@
 """Persistent SM120 CuTe-DSL 18-Layer Cooperative Decode Megakernel for PaddleOCR-VL.
 
 Single-launch cooperative SM120 megakernel executing all 18 Ernie4_5 GQA layers in one launch:
-  - Supports both BF16 (`is_mxfp8=False`) and MXFP8 (`is_mxfp8=True`) stacked body weights.
+  - Serving dispatches plain BF16 single-GPU decode at `B in {1, 2, 4}` (`MEGAKERNEL_SERVE_MAX_BATCH = 4`);
+    the kernel also supports `P = 1..8` (`MEGAKERNEL_MAX_BATCH = 8`) and MXFP8 stacked weights in direct tests.
   - Supports both BF16 KV (`kv_fp8=False`) and FP8 E4M3 KV (`kv_fp8=True`).
-  - Supports `P = 1..8` (`MEGAKERNEL_MAX_BATCH = 8`) with `query_start_loc` / `live_counts`
-    guarding inactive rows and padded slots.
+  - Uses `query_start_loc` and `live_counts` to guard inactive rows and padded slots.
   - Clamp-safe cooperative grid (`COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS`,
     `min_compute_sms=1`): reads the runtime CTA count via `cute.arch.grid_dim()[0]` for every
-    3-slot ring barrier and grid-stride stage loop so one compiled specialization runs at any
-    grid size `gdim >= 1` across smaller-SM SKUs and CUDA Green Context partitions.
+    3-slot ring barrier and grid-stride stage loop so one compiled specialization runs cleanly at
+    any grid size `gdim >= 1` across smaller-SM SKUs and CUDA Green Context partitions without
+    pinning graphs to the export GPU's SM count.
   - Stage pipeline (`block = (128, 1, 1)` = 4 warps):
       * Stage 1+2: In-SMEM RMSNorm(1024) + RoPE-paired `W_qkv [2560, 1024]` (160 tiles) + fused
                    NeoX 1D/3D MRoPE + direct paged KV scatter.
@@ -106,7 +107,7 @@ S_DOWN_BYTES = (HIDDEN // 128) * (INTER // 128) * 512  # 98,304
 
 # Compile-time max supported token count (`P <= 8` fits one N=8 MMA tile).
 MEGAKERNEL_MAX_BATCH = 8
-MEGAKERNEL_SERVE_MAX_BATCH = 8
+MEGAKERNEL_SERVE_MAX_BATCH = 4
 DEFAULT_DOWN_SPLIT_K = 3
 MEGAKERNEL_MIN_COMPUTE_SMS = 1
 MEGAKERNEL_THREADS = 128
@@ -394,44 +395,23 @@ def _record_megakernel_cooperative_capture(
 ) -> None:
     """Record cooperative grid-clamping policy and minimum SM floor during graph capture."""
     from b12x._lib.utils import device as b12x_device
+    from ignition.runtime_patches import static_triton
 
     if getattr(b12x_device, "_compile_only_launches_active", lambda: False)():
         return
-    min_sms_local = getattr(b12x_device, "_CAPTURE_MIN_COMPUTE_SMS_LOCAL", None)
-    min_sms_active = bool(getattr(min_sms_local, "stack", None))
-    record_capture = None
-    record_policy = None
-    policy_active = False
-    try:
-        from ignition.runtime_patches import static_triton as _static_triton
-
-        policy_local = getattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", None)
-        policy_active = bool(getattr(policy_local, "stack", None))
-        record_capture = getattr(_static_triton, "record_cooperative_kernel_capture", None)
-        record_policy = getattr(_static_triton, "record_cooperative_grid_policy", None)
-    except ImportError:
-        pass
-    can_record_policy = policy_active and (callable(record_capture) or callable(record_policy))
-    if not min_sms_active and not can_record_policy:
+    if not (
+        static_triton._has_active_cooperative_policy_tracker()
+        or static_triton._has_active_min_compute_sms_tracker()
+    ):
         return
     fn_handle = _compiled_cufunction_handle(compiled)
-    if policy_active and fn_handle <= 0:
-        raise ValueError(
-            f"cooperative megakernel function handle must be a positive integer, got {fn_handle!r}"
-        )
-    if callable(record_capture) and fn_handle > 0:
-        record_capture(
-            fn_handle,
-            policy=COOPERATIVE_GRID_POLICY,
-            min_compute_sms=int(min_compute_sms),
-            total_ctas=int(grid_x),
-            blocks_per_sm=blocks_per_sm,
-        )
-        return
-    if policy_active and callable(record_policy):
-        record_policy(fn_handle, COOPERATIVE_GRID_POLICY)
-    if min_sms_active:
-        b12x_device.record_min_compute_sms(int(min_compute_sms))
+    static_triton.record_cooperative_kernel_capture(
+        fn_handle,
+        policy=COOPERATIVE_GRID_POLICY,
+        min_compute_sms=int(min_compute_sms),
+        total_ctas=int(grid_x),
+        blocks_per_sm=blocks_per_sm,
+    )
 
 
 class _PersistentPaddleDecodeMegakernel18L:

@@ -137,14 +137,26 @@ class PaddleOCRVLParameters(RecipeParameters):
         return weights_bytes + VOCABULARY * (HIDDEN // 2 + HIDDEN // 16) + 4
 
 
-def resolve_local_draft_snapshot(snapshot: Path, explicit: str | None) -> Path:
-    """Resolve the local DFlash2 checkpoint directory from --draft-checkpoint or <model>/dflash2."""
-    candidate = Path(explicit) if explicit is not None else Path(snapshot) / DRAFT_SUBDIR
+def draft_snapshot_path(snapshot: Path, explicit: str | None) -> Path:
+    """Return the candidate local DFlash2 checkpoint path from --draft-checkpoint or <model>/dflash2."""
+    return Path(explicit) if explicit is not None else Path(snapshot) / DRAFT_SUBDIR
+
+
+def validate_local_draft_snapshot(candidate: Path) -> Path:
+    """Verify a local DFlash2 checkpoint directory contains weights and return its resolved path."""
+    candidate = Path(candidate)
     if has_draft_checkpoint_files(candidate, allow_sharded=True):
         return candidate.resolve()
     raise FileNotFoundError(
         f"DFlash2 drafter checkpoint not found at {candidate}; "
         "pass --draft-checkpoint <dir> or --no-draft / --no-mtp"
+    )
+
+
+def resolve_local_draft_snapshot(snapshot: Path, explicit: str | Path | None) -> Path:
+    """Resolve and validate the local DFlash2 checkpoint directory."""
+    return validate_local_draft_snapshot(
+        draft_snapshot_path(snapshot, None if explicit is None else str(explicit))
     )
 
 
@@ -171,13 +183,9 @@ def prepare(
     )
     params: PaddleOCRVLParameters = kwargs["parameters"]
     use_draft = plan.speculation is not None and not params.ocr_options.no_draft
-    draft_snapshot = None
-    if use_draft:
-        draft_snapshot = (
-            Path(params.ocr_options.draft_checkpoint)
-            if params.ocr_options.draft_checkpoint is not None
-            else Path(snapshot) / DRAFT_SUBDIR
-        )
+    draft_snapshot = (
+        draft_snapshot_path(snapshot, params.ocr_options.draft_checkpoint) if use_draft else None
+    )
     config = PreparationConfig(**kwargs, draft_snapshot=draft_snapshot)
     return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)
 

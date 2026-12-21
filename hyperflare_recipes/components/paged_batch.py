@@ -1159,7 +1159,6 @@ class PreparedBatch:
         target_token_capacity=None,
         input_vocabulary=None,
         validate_prefill=None,
-        allow_packed_vision: bool = False,
         page_tokens=PAGE_TOKENS,
         buffers=None,
         functional_validation: bool = False,
@@ -1175,8 +1174,6 @@ class PreparedBatch:
         if mode not in ("prefill", "decode"):
             raise ValueError("Paged batch requires prefill or decode mode")
         if mode == "prefill" and self.rows != 1:
-            if validate_prefill is not None and not allow_packed_vision:
-                raise ValueError("Packed multi-request prefill does not support vision prefill validation")
             if self.sample_count != self.rows:
                 raise ValueError("Packed multi-request prefill requires one sample index per request row")
         self.pool = pool

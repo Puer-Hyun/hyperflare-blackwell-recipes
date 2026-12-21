@@ -73,7 +73,10 @@ from .cute_decode_megakernel import (
     megakernel_scratch_layout,
     optimal_num_ctas,
 )
-from .cute_kernels import precompile_all as precompile_cute_kernels
+from .cute_kernels import (
+    precompile_all as precompile_cute_kernels,
+    validate_fp8_vision_attn_support,
+)
 from .decoder import DecoderScratch, PreparedDecoder, build_inv_freq
 from .dflash import SpeculativePreparation
 from .draft_config import DRAFT_SELECTOR_TOP_K
@@ -264,20 +267,13 @@ def prepare(
     core_storage,
 ) -> PreparedModel:
     snapshot = Path(snapshot).resolve()
-    draft_snapshot = (
-        resolve_local_draft_snapshot(
-            snapshot,
-            config.parameters.ocr_options.draft_checkpoint
-            if config.parameters.ocr_options.draft_checkpoint is not None
-            else str(config.draft_snapshot),
-        )
-        if config.mtp
-        else None
-    )
+    draft_snapshot = resolve_local_draft_snapshot(snapshot, config.draft_snapshot) if config.mtp else None
     device = torch.device("cuda", config.device)
     torch.cuda.set_device(device)
 
     llm_mxfp8, vit_mxfp8, head_mxfp8, fp8_vit_attn, kv_dtype = resolve_precision(config.parameters)
+    if config.vision and fp8_vit_attn:
+        validate_fp8_vision_attn_support(device)
     model_config = PaddleOCRVLConfig.load(
         snapshot,
         online_mxfp8=llm_mxfp8,
@@ -303,6 +299,7 @@ def prepare(
         include_vision=config.vision,
         include_mxfp8_llm=llm_mxfp8,
         include_mxfp8_vision=vit_mxfp8,
+        include_fp8_vision_attn=fp8_vit_attn,
         kv_fp8=kv_fp8_flag,
         eps=model_config.rms_norm_eps,
         vision_eps=model_config.vision_layer_norm_eps,
@@ -381,6 +378,7 @@ def prepare(
                     "online_mxfp8": llm_mxfp8,
                     "mxfp8_vision": vit_mxfp8,
                     "mxfp8_head": head_mxfp8,
+                    "fp8_vision_attn": fp8_vit_attn,
                     "kv_dtype": kv_dtype,
                     "patches": list(patches),
                     "vision_batch": MAX_VISION_BATCH if patches else 0,
@@ -461,49 +459,45 @@ def prepare(
         if patches:
             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
 
-        shared_megakernel_scratch = None
-        if weights.stacked_llm is not None:
-            max_mg_bytes = max(
-                megakernel_scratch_layout(p, optimal_num_ctas(device, p))["total_bytes"]
-                for p in range(1, MEGAKERNEL_SERVE_MAX_BATCH + 1)
-            )
-            shared_megakernel_scratch = torch.zeros(max_mg_bytes, dtype=torch.uint8, device=device)
-
-        speculation = None
-        if config.mtp and config.speculative_round_shapes:
-            speculation = SpeculativePreparation(
-                weights,
-                pool,
-                requests,
-                inputs,
-                decode_storage,
-                inv_freq=inv_freq,
-                completion=completion,
-                frame=frame,
-                sequence=sequence,
-                session=session,
-                workspace=arena,
-                verification_width=config.verification_width,
-                vocabulary_top_k=vocab_top_k,
-                megakernel_scratch=shared_megakernel_scratch,
-            )
-
     forwards, signatures = {}, {}
     prefills = prefill_capacities(config.prefill_chunk_size)
     batches = batch_capacities(config.max_active)
     modes = serving_modes(config.mtp, config.mtp_only)
 
+    shared_megakernel_scratch = None
     megakernel_scratches: dict[int, torch.Tensor] = {}
-    if shared_megakernel_scratch is not None:
+    if not llm_mxfp8 and weights.stacked_llm is not None and (False in modes):
+        max_mg_bytes = max(
+            megakernel_scratch_layout(p, optimal_num_ctas(device, p))["total_bytes"]
+            for p in range(1, MEGAKERNEL_SERVE_MAX_BATCH + 1)
+        )
+        shared_megakernel_scratch = torch.zeros(max_mg_bytes, dtype=torch.uint8, device=device)
         for b in range(1, MEGAKERNEL_SERVE_MAX_BATCH + 1):
             megakernel_scratches[b] = shared_megakernel_scratch
-        if False in modes:
-            for b in batches:
-                if 1 <= b <= MEGAKERNEL_SERVE_MAX_BATCH:
-                    get_compiled_megakernel(
-                        device, b, b, llm_mxfp8, kv_fp8_flag, blocks,
-                        is_3d_rope=bool(config.vision), has_taps=False, down_split_k=DEFAULT_DOWN_SPLIT_K,
-                    )
+        for b in batches:
+            if 1 <= b <= MEGAKERNEL_SERVE_MAX_BATCH:
+                get_compiled_megakernel(
+                    device, b, b, False, kv_fp8_flag, blocks,
+                    is_3d_rope=False, has_taps=False, down_split_k=DEFAULT_DOWN_SPLIT_K,
+                )
+
+    speculation = None
+    if config.mtp and config.speculative_round_shapes:
+        speculation = SpeculativePreparation(
+            weights,
+            pool,
+            requests,
+            inputs,
+            decode_storage,
+            inv_freq=inv_freq,
+            completion=completion,
+            frame=frame,
+            sequence=sequence,
+            session=session,
+            workspace=arena,
+            verification_width=config.verification_width,
+            vocabulary_top_k=vocab_top_k,
+        )
 
     terminal_caps = set(
         terminal_prefill_capacities(prefills, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"))
@@ -612,7 +606,6 @@ def prepare(
                     shard=weights.shard,
                     pool=pool,
                     validate_prefill=None if vision_state is None else vision_state.validate_prefill_packed,
-                    allow_packed_vision=(vision_state is not None),
                 )
                 context_factory = (
                     partial(PreparedContext, runtime=None, coordinator=None, compact_prefill=False)
@@ -637,7 +630,7 @@ def prepare(
                 fields = (*forward_inputs, *(vision_prefill.packed_buffers() if vision_prefill is not None else ()))
                 add(name, forward, "terminal_prefill", batch_rows, req_tokens, fields, enabled, packed=packed_tokens)
 
-            # Plain decode graphs (when speculation is disabled: B <= 2 -> 18L Megakernel; B >= 4 -> b12x TC)
+            # Plain decode graphs (when speculation is disabled: BF16 B in {1, 2, 4} -> 18L Megakernel; larger batches or MXFP8 -> b12x TC).
             if not enabled:
                 for capacity in reversed(batches):
                     name = f"decode{capacity}"

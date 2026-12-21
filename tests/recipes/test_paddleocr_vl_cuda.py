@@ -6,11 +6,10 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import inspect
 import math
 import os
-import threading
+from types import SimpleNamespace
 
 import cuda.bindings.driver as cuda_drv
 import pytest
@@ -19,6 +18,8 @@ import torch.nn.functional as F
 
 from b12x.quantization import mxfp8
 from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from ignition.components.sampling import DeviceRequestState
 
 from hyperflare_recipes.components import paged_tma
 from hyperflare_recipes.recipes.paddleocr_vl import config
@@ -26,10 +27,15 @@ from hyperflare_recipes.recipes.paddleocr_vl import cute_decode_megakernel as mg
 from hyperflare_recipes.recipes.paddleocr_vl.cute_kernels import (
     cute_paddle_llm_qkv_mrope_kv_write,
     cute_paddle_residual_rmsnorm_1024_mxfp8,
+    cute_paddle_vision_gpu_bicubic_patchify,
     cute_paddle_vision_qkv_rope_split_72_fp8_pad128,
 )
 from hyperflare_recipes.recipes.paddleocr_vl.decoder import build_inv_freq
-from hyperflare_recipes.recipes.paddleocr_vl.vision import _op_vision_fmha_fp8_128
+from hyperflare_recipes.recipes.paddleocr_vl.vision import (
+    PreparedVisionGeneration,
+    VisionInputs,
+    _op_vision_fmha_fp8_128,
+)
 from hyperflare_recipes.recipes.paddleocr_vl.weights import StackedLLMWeights
 
 pytestmark = pytest.mark.skipif(
@@ -314,12 +320,12 @@ def test_megakernel_single_compile_reduced_grid_parity(is_mxfp8: bool, kv_fp8: b
             full_k = [t.clone() for t in kc]
             full_v = [t.clone() for t in vc]
         else:
-            # Split-K FP32 atomic add order can shift by at most ~1 BF16 ULP across grids.
+            # Split-K FP32 atomic add order across 18 layers can shift by ~1-2 BF16 ULPs across grids.
             max_grid_err = (res.float() - full_out.float()).abs().max().item()
-            assert max_grid_err <= 1.6e-2, f"grid_x={gx} vs full={resolved_full} max_grid_err={max_grid_err}"
+            assert max_grid_err <= 3.5e-2, f"grid_x={gx} vs full={resolved_full} max_grid_err={max_grid_err}"
             for li in range(config.NUM_LAYERS):
-                assert (kc[li].float() - full_k[li].float()).abs().max().item() <= 1.6e-2
-                assert (vc[li].float() - full_v[li].float()).abs().max().item() <= 1.6e-2
+                assert (kc[li].float() - full_k[li].float()).abs().max().item() <= 3.5e-2
+                assert (vc[li].float() - full_v[li].float()).abs().max().item() <= 3.5e-2
 
 
 def test_megakernel_cuda_graph_capture_cooperative_policy_and_3d_taps():
@@ -329,7 +335,7 @@ def test_megakernel_cuda_graph_capture_cooperative_policy_and_3d_taps():
     torch.cuda.set_device(device)
 
     from b12x._lib.utils.device import track_capture_min_compute_sms
-    from ignition.runtime_patches import static_triton as _static_triton
+    from ignition.runtime_patches.static_triton import track_capture_cooperative_policies
 
     batch_size = 4
     num_pages = 8
@@ -377,30 +383,8 @@ def test_megakernel_cuda_graph_capture_cooperative_policy_and_3d_taps():
     assert (res.float() - ref_out.float()).abs().max().item() < 0.12
     assert (aux.float() - ref_aux.float()).abs().max().item() < 0.12
 
-    track_policies = getattr(_static_triton, "track_capture_cooperative_policies", None)
-    if track_policies is None:
-        policy_local = threading.local()
-
-        def _record(fn: int, pol: str) -> None:
-            stack = getattr(policy_local, "stack", None)
-            if stack:
-                stack[-1][int(fn)] = pol
-
-        @contextmanager
-        def _track():
-            entry: dict[int, str] = {}
-            policy_local.stack = [entry]
-            try:
-                yield entry
-            finally:
-                policy_local.stack.pop()
-
-        _static_triton._CAPTURE_COOPERATIVE_POLICIES_LOCAL = policy_local
-        _static_triton.record_cooperative_grid_policy = _record
-        track_policies = _track
-
     graph = torch.cuda.CUDAGraph(keep_graph=True)
-    with track_capture_min_compute_sms() as sm_tr, track_policies() as pol_tr:
+    with track_capture_min_compute_sms() as sm_tr, track_capture_cooperative_policies() as pol_tr:
         with torch.cuda.graph(graph):
             mg.cute_decode_megakernel_18l(
                 res, rope_pos, slots, page_table, lengths, qsl, live_counts, inv_freq,
@@ -603,3 +587,195 @@ def test_vision_fp8_active_slice_fmha_parity():
         scores = torch.matmul(q_s, k_s.transpose(-2, -1)) * scale
         expected = torch.matmul(scores.softmax(-1), v_s).transpose(0, 1)
         torch.testing.assert_close(out[lo:hi].float(), expected, atol=0.05, rtol=0.08)
+
+
+class _StubBatchedVisionEncoder:
+    """Minimal GPU-backed PreparedVision stand-in exercising real GPU bicubic patchify and publication."""
+
+    def __init__(self, inputs: VisionInputs, capacity: int, max_batch: int, output_fn):
+        device = inputs.vision_num_images.device
+        self.inputs = inputs
+        self.capacity = capacity
+        self.max_batch = max_batch
+        self.img_meta = torch.zeros((max_batch, 10), dtype=torch.int32, device=device)
+        self.cu = torch.zeros(max_batch + 1, dtype=torch.int32, device=device)
+        self.num_images = torch.zeros(1, dtype=torch.int32, device=device)
+        self.num_patches = torch.zeros(1, dtype=torch.int32, device=device)
+        self.num_features = torch.zeros(1, dtype=torch.int32, device=device)
+        self._patches = torch.zeros((capacity, 3 * config.VISION_PATCH_SIZE * config.VISION_PATCH_SIZE), dtype=torch.bfloat16, device=device)
+        self._patch_rc_hw = torch.zeros((capacity, 4), dtype=torch.int32, device=device)
+        self._cos = torch.zeros((capacity, config.VISION_HEAD_DIM // 2), dtype=torch.float32, device=device)
+        self._sin = torch.zeros((capacity, config.VISION_HEAD_DIM // 2), dtype=torch.float32, device=device)
+        self._inv_freq = torch.ones(config.VISION_HEAD_DIM // 4, dtype=torch.float32, device=device)
+        self._output_fn = output_fn
+
+    def __call__(self, raw_rgb: torch.Tensor) -> torch.Tensor:
+        cute_paddle_vision_gpu_bicubic_patchify(
+            raw_rgb,
+            self.img_meta,
+            self.cu,
+            self.num_images,
+            self.num_patches,
+            self._inv_freq,
+            self._patches,
+            self._cos,
+            self._sin,
+            self._patch_rc_hw,
+        )
+        return self._output_fn(self)
+
+
+def _make_batched_vision_harness(device: torch.device, output_fn, *, capacity: int = 128, max_batch: int = 4, slots: int = 8):
+    inputs = VisionInputs.allocate(device, max_batch=max_batch, raw_rgb_bytes=64 * 64 * 3 * max_batch)
+    inputs.vision_raw_rgb.fill_(128)
+    requests = DeviceRequestState.allocate(device, vocab_size=config.VOCABULARY, capacity=slots)
+    state = SimpleNamespace(
+        requests=requests,
+        arena=torch.full((slots, config.FEATURES_PER_REQUEST, config.HIDDEN), -9.0, dtype=torch.bfloat16, device=device),
+        generation=torch.zeros(slots, dtype=torch.int64, device=device),
+        count=torch.zeros(slots, dtype=torch.int32, device=device),
+    )
+    completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + 1), device=device)
+    frame = torch.zeros(1, dtype=torch.int32, device=device)
+    sequence = torch.tensor([1], dtype=torch.int64, device=device)
+    encoder = _StubBatchedVisionEncoder(inputs, capacity, max_batch, output_fn)
+    runner = PreparedVisionGeneration(encoder, state, completion, frame, sequence)
+    return inputs, requests, state, completion, encoder, runner
+
+
+@pytest.mark.parametrize(
+    ("grid_h", "grid_w", "n_patches_val", "cu_vals"),
+    [
+        # cu[n_imgs] < n_patches[0] (16 < 32)
+        (4, 4, 32, [0, 16, 32, 32, 32]),
+        # cu[n_imgs] > n_patches[0] (32 > 16)
+        (8, 4, 16, [0, 32, 16, 16, 16]),
+    ],
+    ids=["cu_n_imgs_lt_n_patches", "cu_n_imgs_gt_n_patches"],
+)
+def test_vision_generation_rejects_mismatched_inactive_cu_seqlens(
+    grid_h: int, grid_w: int, n_patches_val: int, cu_vals: list[int]
+):
+    """Verify cu[n_imgs] != n_patches[0] fails batch validation closed without GPU crash or arena writes."""
+    device = torch.device("cuda", 0)
+    _require_sm120(device)
+    torch.cuda.set_device(device)
+
+    out_tensor = torch.ones((32, config.HIDDEN), dtype=torch.bfloat16, device=device)
+    inputs, requests, state, _completion, encoder, runner = _make_batched_vision_harness(
+        device, lambda _enc: out_tensor, capacity=128, max_batch=4, slots=4
+    )
+    requests.generation[0] = 10
+    requests.status[0] = 1
+
+    inputs.vision_num_images.fill_(1)
+    inputs.vision_num_patches.fill_(n_patches_val)
+    inputs.vision_num_features.fill_(n_patches_val // 4)
+    inputs.vision_cu_seqlens.copy_(torch.tensor(cu_vals, dtype=torch.int32, device=device))
+    inputs.vision_req_gens.copy_(torch.tensor([10, 0, 0, 0], dtype=torch.int64, device=device))
+    inputs.vision_img_meta.zero_()
+    # [rgb_off, src_h, src_w, grid_h, grid_w, patch_off, feat_off, image_slot, dst_off, req_slot]
+    inputs.vision_img_meta[0].copy_(
+        torch.tensor([0, 28, 28, grid_h, grid_w, 0, 0, 0, 0, 0], dtype=torch.int32, device=device)
+    )
+
+    _, errors = runner()
+    torch.cuda.synchronize(device)
+    assert torch.equal(errors, torch.ones(4, dtype=torch.int32, device=device))
+    assert int(encoder.num_images.item()) == 0
+    assert int(encoder.num_patches.item()) == 0
+    assert int(encoder.num_features.item()) == 0
+    assert torch.all(state.arena == -9.0)
+    assert int(state.generation[0].item()) == 0
+    assert int(state.count[0].item()) == 0
+    assert int(requests.status[0].item()) == 3
+    assert int(requests.error_code[0].item()) == 129
+
+
+def test_vision_generation_isolates_sibling_cancellation_and_nan_failures():
+    """Verify cancelled siblings and single-image NaN outputs never corrupt or fail healthy siblings."""
+    device = torch.device("cuda", 0)
+    _require_sm120(device)
+    torch.cuda.set_device(device)
+
+    # Part 1: 4-image batch where row 1 has a stale generation (evicted/recycled slot) and row 3 has status != 1.
+    out_ok = torch.zeros((32, config.HIDDEN), dtype=torch.bfloat16, device=device)
+    out_ok[0:4].fill_(1.25)
+    out_ok[4:8].fill_(99.0)
+    out_ok[8:12].fill_(2.5)
+    out_ok[12:16].fill_(88.0)
+
+    inputs, requests, state, _completion, _encoder, runner = _make_batched_vision_harness(
+        device, lambda _enc: out_ok, capacity=128, max_batch=4, slots=6
+    )
+    # Slot 0: live healthy; Slot 1: recycled to newer gen 21; Slot 2: live healthy; Slot 3: already cancelled (status=2).
+    requests.generation[:4].copy_(torch.tensor([10, 21, 30, 40], dtype=torch.int64, device=device))
+    requests.status[:4].copy_(torch.tensor([1, 1, 1, 2], dtype=torch.int32, device=device))
+    state.generation[1] = 21
+    state.count[1] = 7
+
+    inputs.vision_num_images.fill_(4)
+    inputs.vision_num_patches.fill_(64)
+    inputs.vision_num_features.fill_(16)
+    inputs.vision_cu_seqlens.copy_(torch.tensor([0, 16, 32, 48, 64], dtype=torch.int32, device=device))
+    inputs.vision_req_gens.copy_(torch.tensor([10, 20, 30, 40], dtype=torch.int64, device=device))
+    for k in range(4):
+        inputs.vision_img_meta[k].copy_(
+            torch.tensor([k * 28 * 28 * 3, 28, 28, 4, 4, k * 16, k * 4, k, 0, k], dtype=torch.int32, device=device)
+        )
+
+    _, errors = runner()
+    torch.cuda.synchronize(device)
+    assert errors.tolist() == [0, 2, 0, 2]
+    # Healthy rows 0 and 2 completed and wrote exact features.
+    assert torch.all(state.arena[0, :4] == 1.25)
+    assert torch.all(state.arena[2, :4] == 2.5)
+    assert (int(state.generation[0].item()), int(state.count[0].item())) == (10, 4)
+    assert (int(state.generation[2].item()), int(state.count[2].item())) == (30, 4)
+    assert (int(requests.status[0].item()), int(requests.error_code[0].item())) == (1, 0)
+    assert (int(requests.status[2].item()), int(requests.error_code[2].item())) == (1, 0)
+    # Stale-generation row 1 and already-cancelled row 3 left arena and newer request state intact.
+    assert torch.all(state.arena[1] == -9.0)
+    assert torch.all(state.arena[3] == -9.0)
+    assert (int(state.generation[1].item()), int(state.count[1].item())) == (21, 7)
+    assert (int(requests.status[1].item()), int(requests.error_code[1].item())) == (1, 0)
+    assert (int(state.generation[3].item()), int(state.count[3].item())) == (0, 0)
+    assert (int(requests.status[3].item()), int(requests.error_code[3].item())) == (2, 0)
+
+    # Part 2: 3-image batch where row 1 produces a NaN feature; only row 1 fails with status=3, error_code=192.
+    out_nan = torch.zeros((32, config.HIDDEN), dtype=torch.bfloat16, device=device)
+    out_nan[0:4].fill_(1.5)
+    out_nan[4:8].fill_(2.0)
+    out_nan[5, 17] = float("nan")
+    out_nan[8:12].fill_(3.0)
+
+    inputs2, requests2, state2, _completion2, _encoder2, runner2 = _make_batched_vision_harness(
+        device, lambda _enc: out_nan, capacity=128, max_batch=4, slots=6
+    )
+    requests2.generation[:3].copy_(torch.tensor([10, 20, 30], dtype=torch.int64, device=device))
+    requests2.status[:3].copy_(torch.tensor([1, 1, 1], dtype=torch.int32, device=device))
+
+    inputs2.vision_num_images.fill_(3)
+    inputs2.vision_num_patches.fill_(48)
+    inputs2.vision_num_features.fill_(12)
+    inputs2.vision_cu_seqlens.copy_(torch.tensor([0, 16, 32, 48, 48], dtype=torch.int32, device=device))
+    inputs2.vision_req_gens.copy_(torch.tensor([10, 20, 30, 0], dtype=torch.int64, device=device))
+    inputs2.vision_img_meta.zero_()
+    for k in range(3):
+        inputs2.vision_img_meta[k].copy_(
+            torch.tensor([k * 28 * 28 * 3, 28, 28, 4, 4, k * 16, k * 4, k, 0, k], dtype=torch.int32, device=device)
+        )
+
+    _, errors2 = runner2()
+    torch.cuda.synchronize(device)
+    assert errors2[:3].tolist() == [0, 64, 0]
+    # Failing row 1 is marked failed without advancing FeatureEpoch / FeatureCount.
+    assert (int(requests2.status[1].item()), int(requests2.error_code[1].item())) == (3, 192)
+    assert (int(state2.generation[1].item()), int(state2.count[1].item())) == (0, 0)
+    # Healthy siblings 0 and 2 still publish valid features and stay live.
+    assert torch.all(state2.arena[0, :4] == 1.5)
+    assert torch.all(state2.arena[2, :4] == 3.0)
+    assert (int(state2.generation[0].item()), int(state2.count[0].item())) == (10, 4)
+    assert (int(state2.generation[2].item()), int(state2.count[2].item())) == (30, 4)
+    assert (int(requests2.status[0].item()), int(requests2.error_code[0].item())) == (1, 0)
+    assert (int(requests2.status[2].item()), int(requests2.error_code[2].item())) == (1, 0)

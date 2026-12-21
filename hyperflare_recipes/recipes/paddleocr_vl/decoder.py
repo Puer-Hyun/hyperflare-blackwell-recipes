@@ -43,6 +43,7 @@ from .config import (
 )
 from .cute_decode_megakernel import (
     DEFAULT_DOWN_SPLIT_K,
+    MEGAKERNEL_SERVE_MAX_BATCH,
     cute_decode_megakernel_18l,
 )
 from .cute_kernels import (
@@ -388,9 +389,8 @@ class PreparedDecoder:
             and megakernel_scratch is not None
             and getattr(weights, "stacked_llm", None) is not None
             and not weights.stacked_llm.is_mxfp8
-            and 1 <= tokens <= 4
-            and 1 <= num_seqs <= 4
-            and (self.context_capture is None or not self.context_capture.compact)
+            and 1 <= tokens <= MEGAKERNEL_SERVE_MAX_BATCH
+            and 1 <= num_seqs <= MEGAKERNEL_SERVE_MAX_BATCH
         )
 
         self.embedding = PreparedEmbedding(
@@ -474,7 +474,6 @@ class PreparedDecoder:
         capture = self.context_capture.begin(metadata) if self.context_capture is not None else None
         tapped: list[torch.Tensor] = []
         if self._use_megakernel:
-            aux_buf = capture[0] if capture is not None else None
             cute_decode_megakernel_18l(
                 residual,
                 rope_pos,
@@ -488,7 +487,7 @@ class PreparedDecoder:
                 self.megakernel_scratch,
                 self._k_caches,
                 self._v_caches,
-                auxiliary=aux_buf,
+                auxiliary=None,
                 down_split_k=self.down_split_k,
             )
         else:

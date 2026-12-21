@@ -35,7 +35,6 @@ class SpeculativePreparation(DFlash2Preparation):
         verification_width: int = DRAFT_BLOCK_SIZE,
         study_width: int | None = None,
         vocabulary_top_k: int | None = DRAFT_SELECTOR_TOP_K,
-        megakernel_scratch=None,
     ):
         tap_layers = tuple(weights.config.draft.target_layers)
 
@@ -55,7 +54,6 @@ class SpeculativePreparation(DFlash2Preparation):
             del tables, runtime, vocabulary_runtime, coordinator
             mode = kwargs.get("mode", "verify")
             width = metadata.max_query_tokens if mode == "verify" else 1
-            # Forward tap_layers and megakernel_scratch for dense-GQA verification and decode.
             return PreparedDecoder(
                 weights,
                 scratch,
@@ -64,7 +62,6 @@ class SpeculativePreparation(DFlash2Preparation):
                 inv_freq=inv_freq,
                 width=width,
                 tap_layers=tap_layers,
-                megakernel_scratch=megakernel_scratch,
                 vocabulary_parallel=vocabulary_parallel,
                 **kwargs,
             )

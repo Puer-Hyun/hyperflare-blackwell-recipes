@@ -47,6 +47,7 @@ from .config import (
     VISION_RAW_RGB_BYTES,
 )
 from .cute_kernels import (
+    _get_vision_fp8_fmha,
     cute_paddle_post_vit_double_ln_1152,
     cute_paddle_post_vit_double_ln_1152_mxfp8,
     cute_paddle_vision_gelu_exact_mxfp8_4608,
@@ -59,6 +60,7 @@ from .cute_kernels import (
     cute_paddle_vision_qkv_rope_split_72_fp8_pad128,
     cute_paddle_vision_res_layernorm_1152,
     cute_paddle_vision_res_layernorm_1152_mxfp8,
+    validate_fp8_vision_attn_support,
 )
 
 _VISION_SM120_FP8_SCALE_LOG2 = math.log2(math.e) / math.sqrt(float(VISION_HEAD_DIM))
@@ -74,21 +76,8 @@ def _op_vision_fmha_fp8_128(
     max_seqlen: int,
 ) -> None:
     from cutlass import Float32, Int32
-    from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
 
-    kernel = compile_sm120_fmha_fp8_ragged_kernel(
-        in_dtype=torch.float8_e4m3fn,
-        out_dtype=torch.bfloat16,
-        num_qo_heads=VISION_HEADS,
-        num_kv_heads=VISION_HEADS,
-        head_dim=VISION_HEAD_DIM_PAD,
-        is_causal=False,
-        kv_tile=128,
-        q_tile=128,
-        device=q.device,
-        balanced_scheduler=False,
-        valid_head_dim=VISION_HEAD_DIM,
-    )
+    kernel = _get_vision_fp8_fmha(q.device)
     kernel(
         q,
         k,
@@ -377,11 +366,11 @@ class PreparedVision:
         )
 
         self._fused_mxfp8 = len(weights.layers) > 0 and isinstance(weights.layers[0].qkv_w, MXFP8LinearWeight)
-        self._fp8_vision_attn = (
-            bool(fp8_vision_attn)
-            and self._fused_mxfp8
-            and torch.cuda.get_device_capability(device) == (12, 0)
-        )
+        self._fp8_vision_attn = bool(fp8_vision_attn)
+        if self._fp8_vision_attn:
+            if not self._fused_mxfp8:
+                raise ValueError("PaddleOCR-VL FP8 vision attention requires MXFP8 vision weights")
+            validate_fp8_vision_attn_support(device)
         self._mxfp8_merger = isinstance(weights.merger_fc1_w, MXFP8LinearWeight)
         enc_1152 = enc_4352 = enc_4608 = None
         if self._fused_mxfp8:
@@ -418,22 +407,8 @@ class PreparedVision:
             self._e4608_v = self._e4608_sr = self._e4608_sm = None
 
         if self._fp8_vision_attn:
-            from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
-
-            # Warm SM120 FP8 ragged FMHA active-slice D=72 kernel before CUDA graph capture.
-            compile_sm120_fmha_fp8_ragged_kernel(
-                in_dtype=torch.float8_e4m3fn,
-                out_dtype=torch.bfloat16,
-                num_qo_heads=VISION_HEADS,
-                num_kv_heads=VISION_HEADS,
-                head_dim=VISION_HEAD_DIM_PAD,
-                is_causal=False,
-                kv_tile=128,
-                q_tile=128,
-                device=device,
-                balanced_scheduler=False,
-                valid_head_dim=VISION_HEAD_DIM,
-            )
+            # Resolve the cached SM120 FP8 ragged FMHA active-slice D=72 kernel before graph capture.
+            _get_vision_fp8_fmha(device)
             self.attn = None
         else:
             # Native SM120 BF16 D=72 multi-image PreparedVarlenAttention (33-entry cu_seqlens)
@@ -690,19 +665,21 @@ def _publish_batched(
     CuSeqlens,
     NumImages,
     NumFeatures,
-    Error,
+    RowErrors,
     MAX_BATCH: tl.constexpr,
     FEATURES: tl.constexpr,
     HIDDEN_DIM: tl.constexpr,
 ):
     f = tl.program_id(0)
-    if (tl.load(Error) != 0) | (f >= tl.load(NumFeatures)):
+    if f >= tl.load(NumFeatures):
         return
     n_imgs = tl.load(NumImages)
     img_idx = tl.full((), 0, tl.int32)
     for k in range(MAX_BATCH):
         feat_end_k = tl.load(CuSeqlens + k + 1) // 4
         img_idx += tl.where((k < n_imgs) & (f >= feat_end_k), 1, 0)
+    if (img_idx >= n_imgs) | (tl.load(RowErrors + img_idx) != 0):
+        return
     m_base = img_idx * 10
     feat_off = tl.load(ImgMeta + m_base + 6)
     arena_slot = tl.load(ImgMeta + m_base + 7)
@@ -713,7 +690,7 @@ def _publish_batched(
     vf = vals.to(tl.float32)
     bad = (vf != vf) | (tl.abs(vf) == float("inf"))
     if tl.sum(bad.to(tl.int32), axis=0) > 0:
-        tl.atomic_or(Error, 64)
+        tl.atomic_or(RowErrors + img_idx, 64)
         return
     target = (arena_slot.to(tl.int64) * FEATURES + dst_f.to(tl.int64)) * HIDDEN_DIM + cols
     tl.store(Arena + target, vals)
@@ -724,7 +701,7 @@ def _finish_batched(
     ImgMeta,
     ReqGens,
     NumImages,
-    Error,
+    RowErrors,
     FeatureEpoch,
     FeatureCount,
     Generation,
@@ -746,6 +723,7 @@ def _finish_batched(
     active = tl.full((), False, tl.int1)
     epoch = tl.full((), 0, tl.int64)
     new_count = tl.full((), 0, tl.int32)
+    row_err = tl.full((), 0, tl.int32)
     for k in range(MAX_BATCH):
         m_base = k * 10
         req_slot_k = tl.load(ImgMeta + m_base + 9)
@@ -756,16 +734,17 @@ def _finish_batched(
         gw_k = tl.load(ImgMeta + m_base + 4)
         dst_off_k = tl.load(ImgMeta + m_base + 8)
         new_count = tl.where(hit, dst_off_k + (gh_k * gw_k) // 4, new_count)
+        row_err = tl.where(hit, tl.load(RowErrors + k), row_err)
     current = active & (epoch == tl.load(Generation + slot))
-    error = tl.load(Error)
     status, code = tl.full((), 0, tl.int32), tl.full((), 0, tl.int32)
     if active:
-        if error == 0:
+        if (row_err == 0) & current:
             tl.store(FeatureEpoch + slot, epoch)
             tl.store(FeatureCount + slot, new_count)
             status = 1
         else:
-            status, code = 3, 128 + error
+            effective_err = tl.where(row_err != 0, row_err, 2)
+            status, code = 3, 128 + effective_err
             if current & (tl.load(Status + slot) == 1):
                 tl.store(Status + slot, status)
                 tl.store(StateError + slot, code)
@@ -798,7 +777,7 @@ class PreparedBatchedFeaturePublication:
         self.record_fields = _completion_fields(records, records.device, state.requests.capacity)
         self.max_batch = int(inputs.vision_img_meta.shape[0])
 
-    def __call__(self, output, img_meta, cu_seqlens, num_images, num_features, errors):
+    def __call__(self, output, img_meta, cu_seqlens, num_images, num_features, row_errors):
         s, i = self.state, self.inputs
         r = s.requests
         torch.library.wrap_triton(_publish_batched)[(int(output.shape[0]),)](
@@ -808,7 +787,7 @@ class PreparedBatchedFeaturePublication:
             cu_seqlens,
             num_images,
             num_features,
-            errors,
+            row_errors,
             MAX_BATCH=self.max_batch,
             FEATURES=int(s.arena.shape[1]),
             HIDDEN_DIM=int(s.arena.shape[2]),
@@ -818,7 +797,7 @@ class PreparedBatchedFeaturePublication:
             i.vision_img_meta,
             i.vision_req_gens,
             i.vision_num_images,
-            errors,
+            row_errors,
             s.generation,
             s.count,
             r.generation,
@@ -838,13 +817,15 @@ class PreparedBatchedFeaturePublication:
 
 
 class PreparedVisionGeneration:
-    """Validate batched raw RGB8 uploads, run GPU bicubic + NaViT + mlp_AR, and publish all K images."""
+    """Validate batched raw RGB8 uploads, run GPU bicubic + NaViT + mlp_AR, and publish each image with per-row isolation."""
 
     def __init__(self, encoder: PreparedVision, state, completion, frame, sequence):
         self.encoder = encoder
         self.state = state
         device = completion.records.device
-        self.errors = torch.zeros(1, dtype=torch.int32, device=device)
+        # Per-image error bitmask: 1=batch structural error, 2=non-current request,
+        # 4=invalid destination arena/offset, 64=non-finite output (set atomically in _publish_batched).
+        self.errors = torch.zeros(encoder.max_batch, dtype=torch.int32, device=device)
         self.publish = PreparedBatchedFeaturePublication(state, encoder.inputs, completion, frame, sequence)
 
     def __call__(self):
@@ -876,6 +857,48 @@ class PreparedVisionGeneration:
         dst_off = meta[:, 8]
         req_slot = meta[:, 9]
 
+        patches_i = grid_h.long() * grid_w.long()
+        feats_i = patches_i // 4
+
+        # Batch-level structural geometry bounds required to run patchify and varlen attention safely.
+        geom_i = (
+            (src_h > 0)
+            & (src_w > 0)
+            & (grid_h > 0)
+            & (grid_w > 0)
+            & ((grid_h % 2) == 0)
+            & ((grid_w % 2) == 0)
+            & (rgb_off >= 0)
+            & (rgb_off.long() + src_h.long() * src_w.long() * 3 <= raw_cap)
+            & (patch_off >= 0)
+            & (patch_off.long() + patches_i <= capacity)
+            & (feat_off.long() * 4 == patch_off.long())
+            & (cu[:max_b] == patch_off)
+            & (cu[1 : max_b + 1] == patch_off + patches_i.to(torch.int32))
+        )
+        # Enforce cu[n_imgs] == ... == cu[max_b] == n_patches[0] for all inactive trailing entries.
+        inactive_cu_ok = (cu[:max_b] == n_patches[0]) & (cu[1 : max_b + 1] == n_patches[0])
+        geom_ok = torch.where(active, geom_i, inactive_cu_ok).all()
+
+        # Verify active request slots are distinct so each slot writes at most one completion record.
+        both_active = active[:, None] & active[None, :]
+        same_req = (req_slot[:, None] == req_slot[None, :]) & (idx[:, None] != idx[None, :])
+        distinct_reqs = ~(both_active & same_req).any()
+
+        batch_valid = (
+            (n_imgs[0] > 0)
+            & (n_imgs[0] <= max_b)
+            & (n_patches[0] > 0)
+            & (n_patches[0] <= capacity)
+            & (n_patches[0] == n_feats[0] * 4)
+            & (cu[0] == 0)
+            & (cu[max_b] == n_patches[0])
+            & geom_ok
+            & distinct_reqs
+        )
+
+        # Per-image request liveness and arena destination checks isolated per row so a cancelled
+        # or invalid sibling never fails unrelated healthy requests in the same batch.
         safe_req = req_slot.long().clamp(0, r.capacity - 1)
         current = (
             (req_slot >= 0)
@@ -884,45 +907,34 @@ class PreparedVisionGeneration:
             & (gens == r.generation[safe_req])
             & (r.status[safe_req] == 1)
         )
-        patches_i = grid_h.long() * grid_w.long()
-        feats_i = patches_i // 4
         same_epoch = s.generation[safe_req] == gens
-
-        ok_i = current
-        ok_i &= (src_h > 0) & (src_w > 0) & (grid_h > 0) & (grid_w > 0) & ((grid_h % 2) == 0) & ((grid_w % 2) == 0)
-        ok_i &= (rgb_off >= 0) & (rgb_off.long() + src_h.long() * src_w.long() * 3 <= raw_cap)
-        ok_i &= (patch_off >= 0) & (patch_off.long() + patches_i <= capacity) & (feat_off.long() * 4 == patch_off.long())
-        ok_i &= (image_slot >= 0) & (image_slot < s.arena.shape[0])
-        ok_i &= (dst_off >= 0) & (dst_off.long() + feats_i <= FEATURES_PER_REQUEST)
-        ok_i &= dst_off == torch.where(same_epoch, s.count[safe_req], 0)
-        ok_i &= (cu[:max_b] == patch_off) & (cu[1 : max_b + 1] == patch_off + patches_i.to(torch.int32))
-
-        inactive_cu_ok = cu[1 : max_b + 1] == n_patches[0]
-        per_row_ok = torch.where(active, ok_i, inactive_cu_ok).all()
-
-        # Verify active request slots are distinct so each slot writes at most one completion record.
-        both_active = active[:, None] & active[None, :]
-        same_req = (req_slot[:, None] == req_slot[None, :]) & (idx[:, None] != idx[None, :])
-        distinct_reqs = ~(both_active & same_req).any()
-
-        valid = (
-            (n_imgs[0] > 0)
-            & (n_imgs[0] <= max_b)
-            & (n_patches[0] > 0)
-            & (n_patches[0] <= capacity)
-            & (n_patches[0] == n_feats[0] * 4)
-            & (cu[0] == 0)
-            & (cu[max_b] == n_patches[0])
-            & per_row_ok
-            & distinct_reqs
+        live_row = active & current
+        dup_live_arena = (
+            live_row[:, None]
+            & live_row[None, :]
+            & (image_slot[:, None] == image_slot[None, :])
+            & (idx[:, None] != idx[None, :])
+        ).any(dim=1)
+        dest_ok = (
+            (image_slot >= 0)
+            & (image_slot < s.arena.shape[0])
+            & (dst_off >= 0)
+            & (dst_off.long() + feats_i <= FEATURES_PER_REQUEST)
+            & (dst_off == torch.where(same_epoch, s.count[safe_req], 0))
+            & ~dup_live_arena
         )
 
-        self.errors.copy_((~valid).to(torch.int32).reshape(1))
-        e.img_meta.copy_(torch.where(valid & active[:, None], meta, 0))
-        e.cu.copy_(torch.where(valid, cu, 0))
-        e.num_images.copy_(torch.where(valid, n_imgs, 0))
-        e.num_patches.copy_(torch.where(valid, n_patches, 0))
-        e.num_features.copy_(torch.where(valid, n_feats, 0))
+        zeros_err = torch.zeros((max_b,), dtype=torch.int32, device=device)
+        row_err = torch.where(~batch_valid, torch.ones_like(zeros_err), zeros_err)
+        row_err = row_err | torch.where(batch_valid & active & ~current, torch.full_like(zeros_err, 2), 0)
+        row_err = row_err | torch.where(batch_valid & active & current & ~dest_ok, torch.full_like(zeros_err, 4), 0)
+        self.errors.copy_(row_err)
+
+        e.img_meta.copy_(torch.where(batch_valid & active[:, None], meta, 0))
+        e.cu.copy_(torch.where(batch_valid, cu, 0))
+        e.num_images.copy_(torch.where(batch_valid, n_imgs, 0))
+        e.num_patches.copy_(torch.where(batch_valid, n_patches, 0))
+        e.num_features.copy_(torch.where(batch_valid, n_feats, 0))
 
         output = e(i.vision_raw_rgb)
         self.publish(output, e.img_meta, e.cu, e.num_images, e.num_features, self.errors)
