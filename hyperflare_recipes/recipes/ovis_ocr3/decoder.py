@@ -4,12 +4,13 @@
 
 """Single-GPU 24-layer hybrid OvisOCR3 (Qwen3.5-0.8B) decoder (18 GDN + 6 Full GQA).
 
-Three optimized SM120 execution regimes with 100% bit-exact state compatibility:
-  1. Low-latency decode (`B = 1..8`): Single-launch Persistent 24L SM120 Cooperative Decode
-     Megakernel (`cute_decode_megakernel_24l`), supporting BOTH MXFP8 and lossless BF16,
-     and BOTH BF16 and FP8 KV caches.
-  2. High-concurrency batched decode (`B = 16..128`): Single-launch `cute_gdn_decode_fused`
-     per GDN layer + zero-SMEM `cute_qk_norm_mrope_kv_write` + `PreparedPagedAttention` +
+Three optimized SM120 execution regimes with state compatibility across capacities:
+  1. Single-request decode (`B = 1`, `MEGAKERNEL_SERVE_MAX_BATCH = 1`): Single-launch
+     Persistent 24L SM120 Cooperative Decode Megakernel (`cute_decode_megakernel_24l`,
+     supporting `B = 1..8` in direct tests, both MXFP8 and BF16 weights, and both BF16
+     and FP8 KV caches).
+  2. Batched decode (`B = 2..64`): Single-launch `cute_gdn_decode_fused` per GDN layer
+     + zero-SMEM `cute_qk_norm_mrope_kv_write` + `PreparedPagedAttention` +
      `cute_attn_output_gate` + b12x MXFP8 TC-GEMV / TMA-GEMM.
   3. Prefill (`128..4096` tokens): Fused `cute_residual_rmsnorm_mxfp8_1024` (with optional
      zero-overhead BF16 side-output for lossless `in_proj_ba`) + `b12x.sequence.short_conv` +
@@ -908,7 +909,7 @@ class PreparedDecoder:
                 metadata.starts == 0,
                 metadata.live_counts,
                 self.inv_freq,
-                self.pool.backing,
+                self.pool.reserved_backing,
                 self.gdn_offsets,
                 self.pool.layout.row_bytes,
                 self.weights.stacked_llm,

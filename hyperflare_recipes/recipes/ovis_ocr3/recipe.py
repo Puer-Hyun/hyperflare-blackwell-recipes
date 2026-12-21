@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
@@ -21,15 +21,14 @@ from .config import (
     PAGE_TOKENS,
     PATCH_CAPACITIES,
     VISION_PATCH_FEATURES,
-    matches_ovis_ocr3_config,
 )
 
 # Image feature slot: 16,384 BF16 vectors at hidden=1024 -> 32 MiB/slot.
 VISION_SLOT_BYTES = FEATURES_PER_REQUEST * HIDDEN * 2  # 33,554,432
 # Patch upload buffer (32,768 * 1536 * 4) + bilinear interpolation & 2D position metadata (~194 MiB).
 VISION_INPUT_BYTES = PATCH_CAPACITIES[-1] * VISION_PATCH_FEATURES * 4 + PATCH_CAPACITIES[-1] * 64 + 1024
-# 12-layer BF16 vision tower + patch_embed + pos_embed + 2x2 Spatial PatchMerger (~182 MiB).
-VISION_TOWER_BYTES = 191_000_000
+# Exact 12-layer BF16 vision tower + patch_embed + pos_embed + 2x2 Spatial PatchMerger (100,592,896 params * 2 B).
+VISION_TOWER_BYTES = 201_185_792
 VISION_BYTES = VISION_TOWER_BYTES + VISION_INPUT_BYTES
 
 # Exact continuation & KV page footprints (BF16 KV worst-case; FP8 KV is smaller):
@@ -46,18 +45,20 @@ class OvisOCR3Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         supported_scopes=(
-            "bf16kv",
-            "bf16kv-fp8vit",
-            "all",
-            "all-head",
-            "all-head-bf16kv",
-            "all-head-bf16kv-fp8vit",
-            "all-head-fp8kv-fp8vit",
-            "all-head-fp8kv-bf16vit",
-            "all-head-bf16kv-bf16vit",
-            "llm-only",
+            "llm-bf16kv-bf16vit",
+            "llm-bf16kv-mxfp8vit",
+            "llm-bf16kv-fp8vit",
+            "llm-fp8kv-bf16vit",
+            "llm-fp8kv-mxfp8vit",
+            "llm-fp8kv-fp8vit",
+            "llm-head-bf16kv-bf16vit",
+            "llm-head-bf16kv-mxfp8vit",
+            "llm-head-bf16kv-fp8vit",
+            "llm-head-fp8kv-bf16vit",
+            "llm-head-fp8kv-mxfp8vit",
+            "llm-head-fp8kv-fp8vit",
         ),
-        default_scope="bf16kv",
+        default_scope="llm-bf16kv-bf16vit",
     )
 
 
@@ -93,8 +94,7 @@ def usage(prepared):
 _OFFICIAL_REPO = "ATH-MaaS/OvisOCR3"
 _OFFICIAL_REVISION = "5836ee09721235682afe7229595b688e7ba750bb"
 _OFFICIAL_STORED_BYTES = 1_706_030_528
-_OFFICIAL_DEVICE_BYTES = 1_515_000_000
-_RECIPE_SUPPORTS_MATCHES_CONFIG = any(f.name == "matches_config" for f in fields(Recipe))
+_OFFICIAL_DEVICE_BYTES = 1_504_786_048
 
 
 RECIPE = Recipe(
@@ -114,7 +114,6 @@ RECIPE = Recipe(
     ),
     prepare=prepare,
     usage=usage,
-    **({"matches_config": matches_ovis_ocr3_config} if _RECIPE_SUPPORTS_MATCHES_CONFIG else {}),
     checkpoints=(
         Checkpoint(
             alias="ovis-ocr3",

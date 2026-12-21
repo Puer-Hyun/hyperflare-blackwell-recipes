@@ -336,35 +336,32 @@ def _record_megakernel_cooperative_capture(
 ) -> None:
     """Record cooperative grid-clamping policy and minimum SM floor during CUDA graph capture."""
     from b12x._lib.utils import device as b12x_device
+    from ignition.runtime_patches import static_triton
 
-    min_sms_local = getattr(b12x_device, "_CAPTURE_MIN_COMPUTE_SMS_LOCAL", None)
-    min_sms_active = bool(getattr(min_sms_local, "stack", None))
-    record_policy = None
-    policy_active = False
-    try:
-        from ignition.runtime_patches import static_triton as _static_triton
-
-        policy_local = getattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", None)
-        policy_active = bool(getattr(policy_local, "stack", None))
-        record_policy = getattr(_static_triton, "record_cooperative_grid_policy", None)
-    except ImportError:
-        pass
-    can_record_policy = policy_active and callable(record_policy)
-    if not min_sms_active and not can_record_policy:
+    if getattr(b12x_device, "_compile_only_launches_active", lambda: False)():
         return
-    if can_record_policy:
-        fn_handle = _compiled_cu_function_handle(compiled)
-        if fn_handle <= 0:
-            raise ValueError(f"cooperative function handle must be a positive integer, got {fn_handle!r}")
-        record_policy(fn_handle, COOPERATIVE_GRID_POLICY)
-        if min_sms_active:
-            b12x_device.record_min_compute_sms(int(min_compute_sms))
-    elif min_sms_active:
+    policy_active = static_triton._has_active_cooperative_policy_tracker()
+    min_sms_active = static_triton._has_active_min_compute_sms_tracker()
+    if not policy_active and not min_sms_active:
+        return
+    fn_handle = _compiled_cu_function_handle(compiled)
+    if policy_active:
+        static_triton.record_cooperative_kernel_capture(
+            fn_handle,
+            policy=COOPERATIVE_GRID_POLICY,
+            min_compute_sms=int(min_compute_sms),
+            total_ctas=int(total_ctas),
+            blocks_per_sm=blocks_per_sm,
+        )
+    else:
         bps = blocks_per_sm if blocks_per_sm is not None else _compiled_blocks_per_sm(compiled)
-        if bps <= 0:
-            raise RuntimeError(f"cooperative decode megakernel has invalid occupancy blocks_per_sm={bps}")
-        required_sms = (int(total_ctas) + bps - 1) // bps
-        b12x_device.record_min_compute_sms(required_sms)
+        static_triton.record_cooperative_kernel_capture(
+            fn_handle,
+            policy="fixed",
+            min_compute_sms=None,
+            total_ctas=int(total_ctas),
+            blocks_per_sm=bps,
+        )
 
 
 def attention_splits_for_batch(batch_size: int) -> int:
@@ -1926,6 +1923,18 @@ def _op_decode_megakernel_24l(
     if num_ctas < 0:
         raise ValueError(f"num_ctas must be nonnegative (0 = auto), got {num_ctas}")
     batch_size = int(residual.shape[0])
+    if (
+        page_table.ndim != 2
+        or page_table.dtype != torch.int32
+        or page_table.shape[0] != batch_size
+        or page_table.stride(1) != 1
+        or page_table.stride(0) != page_table.shape[1]
+    ):
+        raise ValueError(
+            "OvisOCR3 decode megakernel requires contiguous int32 2D page_table with "
+            f"shape ({batch_size}, cols) and stride (cols, 1), "
+            f"got shape={tuple(page_table.shape)} dtype={page_table.dtype} stride={tuple(page_table.stride())}"
+        )
     pt_stride = int(page_table.stride(0))
     compiled = get_compiled_megakernel(residual.device, batch_size, is_mxfp8, kv_fp8, pt_stride)
     launch_ctas = optimal_num_ctas(residual.device, batch_size, compiled) if num_ctas == 0 else int(num_ctas)

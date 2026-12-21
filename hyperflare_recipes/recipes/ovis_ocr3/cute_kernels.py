@@ -830,6 +830,46 @@ def _get_vision_qkv_rope(device: torch.device, emit_fp8: bool):
         return compiled
 
 
+def _validate_vision_qkv_rope_inputs(
+    qkv: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    q_out: torch.Tensor,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor,
+    emit_fp8: bool,
+) -> None:
+    if qkv.ndim != 2 or qkv.shape[1] != 2304 or qkv.dtype != torch.bfloat16 or not qkv.is_contiguous():
+        raise ValueError(
+            "vision_qkv_rope_split requires contiguous bfloat16 qkv with shape (seq, 2304), "
+            f"got shape={tuple(qkv.shape)} dtype={qkv.dtype} contiguous={qkv.is_contiguous()}"
+        )
+    seq = qkv.shape[0]
+    for name, tensor in (("cos", cos), ("sin", sin)):
+        if (
+            tensor.ndim != 2
+            or tuple(tensor.shape) != (seq, 32)
+            or tensor.dtype != torch.float32
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                f"vision_qkv_rope_split requires contiguous float32 {name} with shape ({seq}, 32), "
+                f"got shape={tuple(tensor.shape)} dtype={tensor.dtype} contiguous={tensor.is_contiguous()}"
+            )
+    out_dtype = torch.float8_e4m3fn if emit_fp8 else torch.bfloat16
+    for name, tensor in (("q_out", q_out), ("k_out", k_out), ("v_out", v_out)):
+        if (
+            tensor.ndim != 3
+            or tuple(tensor.shape) != (seq, 12, 64)
+            or tensor.dtype != out_dtype
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                f"vision_qkv_rope_split requires contiguous {out_dtype} {name} with shape ({seq}, 12, 64), "
+                f"got shape={tuple(tensor.shape)} dtype={tensor.dtype} contiguous={tensor.is_contiguous()}"
+            )
+
+
 @torch.library.custom_op("flare_ovis3::vision_qkv_rope_split", mutates_args=("q_out", "k_out", "v_out"))
 def _op_vision_qkv_rope_split(
     qkv: torch.Tensor,
@@ -840,6 +880,7 @@ def _op_vision_qkv_rope_split(
     v_out: torch.Tensor,
     emit_fp8: bool,
 ) -> None:
+    _validate_vision_qkv_rope_inputs(qkv, cos, sin, q_out, k_out, v_out, emit_fp8)
     compiled = _get_vision_qkv_rope(qkv.device, emit_fp8)
     out_t = Uint8 if emit_fp8 else BFloat16
     with torch.cuda.device(qkv.device):
@@ -860,7 +901,7 @@ def _op_vision_qkv_rope_split(
 
 @_op_vision_qkv_rope_split.register_fake
 def _fake_vision_qkv_rope_split(qkv, cos, sin, q_out, k_out, v_out, emit_fp8) -> None:
-    pass
+    _validate_vision_qkv_rope_inputs(qkv, cos, sin, q_out, k_out, v_out, emit_fp8)
 
 
 def cute_vision_qkv_rope_split(
@@ -875,6 +916,28 @@ def cute_vision_qkv_rope_split_fp8(
     _op_vision_qkv_rope_split(qkv, cos, sin, q_out, k_out, v_out, True)
 
 
+def validate_fp8_vision_attn_support(device: torch.device) -> None:
+    """Fail closed when SM120 FP8 ragged vision FMHA is unavailable."""
+    cap = torch.cuda.get_device_capability(device)
+    if cap != (12, 0):
+        raise ValueError(
+            f"OvisOCR3 FP8 vision attention (*-fp8vit scopes) requires SM120 (12, 0), got SM{cap[0]}{cap[1]}; "
+            "use a BF16-attention vision scope such as llm-bf16kv-bf16vit or llm-bf16kv-mxfp8vit"
+        )
+    try:
+        from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
+    except ImportError as exc:
+        raise RuntimeError(
+            "OvisOCR3 FP8 vision attention (*-fp8vit scopes) requires "
+            "flashinfer.cute_dsl.attention.fmha.sm120.compile_sm120_fmha_fp8_ragged_kernel; "
+            "use a BF16-attention vision scope such as llm-bf16kv-bf16vit or llm-bf16kv-mxfp8vit"
+        ) from exc
+    if not callable(compile_sm120_fmha_fp8_ragged_kernel):
+        raise RuntimeError(
+            "flashinfer.cute_dsl.attention.fmha.sm120.compile_sm120_fmha_fp8_ragged_kernel is not callable"
+        )
+
+
 @torch.library.custom_op("flare_ovis3::vision_sm120_fp8_attn", mutates_args=("out",))
 def _op_vision_sm120_fp8_attn(
     q_fp8: torch.Tensor,
@@ -884,6 +947,7 @@ def _op_vision_sm120_fp8_attn(
     out: torch.Tensor,
     max_seqlen: int,
 ) -> None:
+    validate_fp8_vision_attn_support(q_fp8.device)
     from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
 
     sm_scale = (1.0 / math.sqrt(64.0)) / (VISION_FP8_QK_SCALE * VISION_FP8_QK_SCALE)
@@ -2281,19 +2345,21 @@ def precompile_all(
     include_mxfp8: bool = True,
     include_fp8_vit: bool = False,
     kv_fp8: bool = False,
+    eps: float = 1e-6,
 ) -> None:
     """Compile all OvisOCR3 CuTe-DSL kernels eagerly before CUDA graph capture."""
+    rms_eps = float(eps)
     _get_gdn_decode_fused(device)
     for pos_cols in (1, 3):
-        _get_qk_norm_mrope_kv(device, kv_fp8, False, pos_cols, 1e-6)
-        if kv_fp8 and pos_cols == 3:
-            _get_qk_norm_mrope_kv(device, True, True, 3, 1e-6)
+        _get_qk_norm_mrope_kv(device, kv_fp8, False, pos_cols, rms_eps)
+        if kv_fp8:
+            _get_qk_norm_mrope_kv(device, True, True, pos_cols, rms_eps)
     _get_attn_output_gate(device, False)
     if include_mxfp8:
-        _get_residual_rmsnorm_mxfp8_1024(device, False, False, 1e-6)
-        _get_residual_rmsnorm_mxfp8_1024(device, True, False, 1e-6)
-        _get_residual_rmsnorm_mxfp8_1024(device, False, True, 1e-6)
-        _get_residual_rmsnorm_mxfp8_1024(device, True, True, 1e-6)
+        _get_residual_rmsnorm_mxfp8_1024(device, False, False, rms_eps)
+        _get_residual_rmsnorm_mxfp8_1024(device, True, False, rms_eps)
+        _get_residual_rmsnorm_mxfp8_1024(device, False, True, rms_eps)
+        _get_residual_rmsnorm_mxfp8_1024(device, True, True, rms_eps)
         _get_attn_output_gate(device, True)
     if include_vision:
         _get_vision_pos_rope(device)
@@ -2305,6 +2371,7 @@ def precompile_all(
             _get_vision_res_ln(device, True, True, 1e-6)
             _get_vision_gelu_mxfp8(device)
         if include_fp8_vit:
+            validate_fp8_vision_attn_support(device)
             _get_vision_qkv_rope(device, True)
             from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
 

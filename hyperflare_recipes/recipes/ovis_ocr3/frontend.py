@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from tokenizers import Tokenizer
@@ -15,7 +14,7 @@ from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from hyperflare_recipes.components.image_specs import _QWEN_OPTIONAL_PROCESSOR_FIELDS
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
-from ignition.preparation.frontend import ImageProcessorSpec, prepare_frontend, verified_text_asset
+from ignition.preparation.frontend import ImageProcessorSpec, annotated_template_asset, prepare_frontend
 
 from .config import (
     EOS_TOKEN_ID,
@@ -32,6 +31,8 @@ from .config import (
     VISION_START_TOKEN_ID,
     VISION_TEMPORAL_PATCH_SIZE,
 )
+
+CHAT_TEMPLATE_PATCH = Path(__file__).with_name("assets") / "chat_template.patch.json"
 
 
 def _extract_ovis3_qwen_image(image: dict, model: dict, *, max_pixels: int = MAX_PIXELS_CAP) -> dict:
@@ -104,58 +105,18 @@ def frontend_contract(*, vision: bool = True) -> dict:
     )
 
 
-def annotate_chat_template(source: str) -> str:
-    """Insert Helios `{%- mark -%}` turn boundaries into OvisOCR3's Qwen3.5 chat template.
-
-    Preserves rendered text 100% bit-for-bit across all options (`enable_thinking`
-    omitted / False -> `<think>\\n\\n</think>\\n\\n`, `enable_thinking=True` -> `<think>\\n`).
-    """
-    if "{%- mark" in source or "{% mark" in source:
-        return source
-    replacements = (
-        (
-            "{{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>' + '\\n' }}",
-            "{{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>' + '\\n' }}{%- mark -%}",
-        ),
-        (
-            "{{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}",
-            "{{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}{%- mark -%}",
-        ),
-        (
-            "        {{- '<|im_end|>\\n' }}\n    {%- elif message.role == \"tool\" %}",
-            "        {{- '<|im_end|>\\n' }}{%- mark -%}\n    {%- elif message.role == \"tool\" %}",
-        ),
-        (
-            "    {{- '<|im_end|>\\n' }}\n{%- else %}",
-            "    {{- '<|im_end|>\\n' }}{%- mark -%}\n{%- else %}",
-        ),
-    )
-    patched = source
-    hits = 0
-    for old, new in replacements:
-        if old in patched:
-            patched = patched.replace(old, new, 1)
-            hits += 1
-    if hits == 0:
-        raise ValueError("OvisOCR3 chat_template.jinja does not contain expected <|im_end|> turn markers")
-    return patched
+def chat_template_asset(snapshot: Path) -> dict[str, str]:
+    """Annotate OvisOCR3's pinned chat_template.jinja with Helios turn marks."""
+    source = (Path(snapshot) / "chat_template.jinja").read_bytes()
+    return annotated_template_asset(source, CHAT_TEMPLATE_PATCH)
 
 
 def runtime_assets(snapshot: Path) -> dict[str, dict[str, str]]:
-    """Build verified tokenizer + marked chat_template assets matching HF bit-for-bit."""
+    """Build verified tokenizer and SHA-256-pinned chat_template assets."""
     snapshot = Path(snapshot)
-    template_path = snapshot / "chat_template.jinja"
-    if template_path.is_file():
-        raw_template = template_path.read_text(encoding="utf-8")
-    else:
-        tok_cfg = json.loads((snapshot / "tokenizer_config.json").read_text(encoding="utf-8"))
-        raw_template = tok_cfg.get("chat_template")
-        if not isinstance(raw_template, str) or not raw_template:
-            raise ValueError(f"missing chat_template.jinja and tokenizer_config.chat_template in {snapshot}")
-    annotated = annotate_chat_template(raw_template)
     return {
         "tokenizer": verified_file_asset(snapshot / "tokenizer.json"),
-        "chat_template": verified_text_asset(annotated),
+        "chat_template": chat_template_asset(snapshot),
     }
 
 

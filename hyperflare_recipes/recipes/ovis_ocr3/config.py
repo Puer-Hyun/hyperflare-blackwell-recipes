@@ -114,27 +114,6 @@ def rotary_axes(rotary: Mapping[str, object], pairs: int = HALF_ROTARY_DIM) -> t
     return axes
 
 
-def matches_ovis_ocr3_config(raw: Mapping[str, object]) -> bool:
-    """Return True iff config.json describes an OvisOCR3 / Qwen3.5-0.8B checkpoint."""
-    if raw.get("architectures") != ["Qwen3_5ForConditionalGeneration"]:
-        return False
-    text = raw.get("text_config")
-    if not isinstance(text, Mapping):
-        return False
-    return (
-        text.get("model_type") == "qwen3_5_text"
-        and text.get("hidden_size") == HIDDEN
-        and text.get("intermediate_size") == INTERMEDIATE
-        and text.get("num_hidden_layers") == NUM_LAYERS
-        and text.get("linear_num_key_heads") == GDN_K_HEADS
-        and text.get("linear_num_value_heads") == GDN_V_HEADS
-        and text.get("num_attention_heads") == Q_HEADS
-        and text.get("num_key_value_heads") == KV_HEADS
-        and text.get("head_dim") == HEAD_DIM
-        and text.get("tie_word_embeddings") is True
-    )
-
-
 @dataclass(frozen=True)
 class OvisOCR3Config:
     text: dict

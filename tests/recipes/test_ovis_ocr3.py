@@ -6,27 +6,34 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import replace
+import hashlib
 import json
+import math
+from pathlib import Path
 import subprocess
 import sys
-import threading
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from hyperflare_recipes.parameters import OnlineMXFP8Parameters
 from hyperflare_recipes.recipes import aliases, recipes, resolve
 from hyperflare_recipes.recipes.ovis_ocr3 import config as ovis_config
 from hyperflare_recipes.recipes.ovis_ocr3 import contract as ovis_contract
 from hyperflare_recipes.recipes.ovis_ocr3 import cute_decode_megakernel as ovis_mg
+from hyperflare_recipes.recipes.ovis_ocr3 import cute_kernels as ovis_ck
 from hyperflare_recipes.recipes.ovis_ocr3 import frontend as ovis_frontend
 from hyperflare_recipes.recipes.ovis_ocr3 import pool as ovis_pool
 from hyperflare_recipes.recipes.ovis_ocr3 import recipe as ovis_recipe
 from hyperflare_recipes.recipes.ovis_ocr3 import weights as ovis_weights
-from hyperflare_recipes.recipes.ovis_ocr3.bootstrap import PreparationConfig, resolve_precision
-from hyperflare_recipes.parameters import OnlineMXFP8Parameters
+from hyperflare_recipes.recipes.ovis_ocr3.bootstrap import (
+    PRECISION_SCOPES,
+    PreparationConfig,
+    resolve_precision,
+)
+from hyperflare_recipes.recipes.qwen38_dense.recipe import VISION_TOWER_BYTES_08B
 from ignition.preparation import contract as ignition_contract
 from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.execution import GraphSignature
@@ -90,15 +97,30 @@ def test_ovis_ocr3_recipe_registration_and_torch_free_declaration():
     assert len(registered) == 1
     assert registered[0] is ovis_recipe.RECIPE
     assert "ovis-ocr3" in aliases()
+    assert getattr(ovis_recipe.RECIPE, "matches_config", None) is None
 
-    for query in ("ovis-ocr3", "ATH-MaaS/OvisOCR3"):
+    pinned = ovis_recipe.RECIPE.checkpoints[0].revision
+    assert len(pinned) == 40
+    for query in ("ovis-ocr3", "ATH-MaaS/OvisOCR3", f"ATH-MaaS/OvisOCR3@{pinned}"):
         resolved = resolve(query)
         assert resolved.recipe is ovis_recipe.RECIPE
         assert resolved.recipe.served_model_name == "OvisOCR3"
         assert resolved.checkpoint.repository == "ATH-MaaS/OvisOCR3"
-        assert len(resolved.checkpoint.revision) == 40
+        assert resolved.checkpoint.revision == pinned
         assert resolved.checkpoint.architecture == "Qwen3_5ForConditionalGeneration"
         assert resolved.checkpoint.device_bytes <= resolved.checkpoint.stored_bytes
+
+    # Qwen/Qwen3.5-0.8B continues to resolve to qwen35_08b (no unintended config-match shadowing).
+    assert resolve("Qwen/Qwen3.5-0.8B").recipe.name == "qwen35_08b"
+
+    # Exact vision tower byte budget matches 12L/768 ViT + merger BF16 weights.
+    expected_vision_bytes = sum(
+        math.prod(shape) * 2
+        for key, shape in ovis_weights.expected_checkpoint_shapes(vision=True).items()
+        if key.startswith(f"{ovis_config.VISION_PREFIX}.")
+    )
+    assert expected_vision_bytes == 201_185_792
+    assert ovis_recipe.VISION_TOWER_BYTES == expected_vision_bytes == VISION_TOWER_BYTES_08B
 
     proc = subprocess.run(
         [
@@ -113,29 +135,6 @@ def test_ovis_ocr3_recipe_registration_and_torch_free_declaration():
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
-
-
-def test_matches_ovis_ocr3_config_positive_and_negative_cases():
-    raw = _sample_ovis_ocr3_raw_config()
-    assert ovis_config.matches_ovis_ocr3_config(raw)
-
-    # Negative cases: other Qwen3.5 sizes and unrelated architectures.
-    assert not ovis_config.matches_ovis_ocr3_config({**raw, "architectures": ["LlamaForCausalLM"]})
-    assert not ovis_config.matches_ovis_ocr3_config({**raw, "text_config": None})
-    for key, bad_val in (
-        ("model_type", "qwen2_text"),
-        ("hidden_size", 2560),
-        ("intermediate_size", 9216),
-        ("num_hidden_layers", 32),
-        ("linear_num_key_heads", 32),
-        ("linear_num_value_heads", 32),
-        ("num_attention_heads", 16),
-        ("num_key_value_heads", 4),
-        ("head_dim", 128),
-        ("tie_word_embeddings", False),
-    ):
-        bad_text = {**raw["text_config"], key: bad_val}
-        assert not ovis_config.matches_ovis_ocr3_config({**raw, "text_config": bad_text})
 
 
 def test_ovis_ocr3_config_load_rotary_precision_and_preparation_validation(tmp_path):
@@ -166,19 +165,29 @@ def test_ovis_ocr3_config_load_rotary_precision_and_preparation_validation(tmp_p
 
     base_params = ovis_recipe.RECIPE.parameters
     assert resolve_precision(base_params) == (False, False, False, False, "bfloat16")
+    assert tuple(PRECISION_SCOPES) == base_params.online_mxfp8.supported_scopes
+    assert base_params.online_mxfp8.default_scope == "llm-bf16kv-bf16vit"
+
+    # Default --online-mxfp8 quantizes LLM body only, leaving KV, head, and ViT in BF16.
+    default_on = replace(base_params, online_mxfp8=replace(base_params.online_mxfp8, enabled=True, scope=None))
+    assert resolve_precision(default_on) == (True, False, False, False, "bfloat16")
+
     for scope in base_params.online_mxfp8.supported_scopes:
         enabled = replace(base_params, online_mxfp8=replace(base_params.online_mxfp8, enabled=True, scope=scope))
-        llm_mxfp8, _vit_mxfp8, _head_mxfp8, _fp8_attn, kv_dtype = resolve_precision(enabled)
+        llm_mxfp8, vit_mxfp8, head_mxfp8, fp8_attn, kv_dtype = resolve_precision(enabled)
         assert llm_mxfp8 is True
-        assert kv_dtype in ("bfloat16", "float8_e4m3fn")
+        assert head_mxfp8 is ("-head-" in scope)
+        assert kv_dtype == ("float8_e4m3fn" if "-fp8kv-" in scope else "bfloat16")
+        assert vit_mxfp8 is (not scope.endswith("-bf16vit"))
+        assert fp8_attn is scope.endswith("-fp8vit")
 
     bad_scope = replace(
         base_params,
         online_mxfp8=OnlineMXFP8Parameters(
             enabled=True,
             scope="bad-scope",
-            supported_scopes=("all", "bad-scope"),
-            default_scope="all",
+            supported_scopes=("llm-bf16kv-bf16vit", "bad-scope"),
+            default_scope="llm-bf16kv-bf16vit",
         ),
     )
     with pytest.raises(ValueError, match="unsupported ovis_ocr3 online_mxfp8 scope"):
@@ -221,13 +230,35 @@ def test_ovis_ocr3_pool_contract_frontend_and_manifest_verification(tmp_path):
     with pytest.raises(ValueError, match="missing"):
         ovis_weights.verify_checkpoint_manifest(bad_manifest, vision=True)
 
-    # Chat template annotation inserts Helios turn marks and rejects templates without markers.
-    src_template = "{{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}"
-    marked = ovis_frontend.annotate_chat_template(src_template)
-    assert "{%- mark -%}" in marked
-    assert ovis_frontend.annotate_chat_template(marked) == marked
-    with pytest.raises(ValueError, match="expected <\\|im_end\\|>"):
-        ovis_frontend.annotate_chat_template("plain template")
+    # SHA-256-pinned chat_template.patch.json validates exact source digest and fails closed on drift.
+    patch_data = json.loads(ovis_frontend.CHAT_TEMPLATE_PATCH.read_text(encoding="utf-8"))
+    assert patch_data["source"] == {
+        "repository": "ATH-MaaS/OvisOCR3",
+        "revision": ovis_recipe.RECIPE.checkpoints[0].revision,
+        "filename": "chat_template.jinja",
+    }
+    assert len(patch_data["source_sha256"]) == 64
+    assert len(patch_data["result_sha256"]) == 64
+    assert patch_data["insertions"] == sorted(patch_data["insertions"])
+    assert len(patch_data["insertions"]) == 2
+
+    (tmp_path / "chat_template.jinja").write_bytes(b"modified template without matching sha256")
+    with pytest.raises(ValueError, match="checkpoint chat template does not match"):
+        ovis_frontend.chat_template_asset(tmp_path)
+
+    # If the pinned checkpoint template is present locally, verify exact SHA-256 patching end-to-end.
+    local_template = Path("/data/cz_ocr_dataset/models/OvisOCR3/chat_template.jinja")
+    if local_template.is_file():
+        src_bytes = local_template.read_bytes()
+        (tmp_path / "chat_template.jinja").write_bytes(src_bytes)
+        asset = ovis_frontend.chat_template_asset(tmp_path)
+        assert asset["sha256"] == patch_data["result_sha256"]
+        assert asset["text"].count("{%- mark -%}") == len(patch_data["insertions"])
+        assert asset["text"].replace("{%- mark -%}", "").encode("utf-8") == src_bytes
+        (tmp_path / "chat_template.jinja").write_bytes(src_bytes + b" ")
+        with pytest.raises(ValueError, match="checkpoint chat template does not match") as exc_info:
+            ovis_frontend.chat_template_asset(tmp_path)
+        assert hashlib.sha256(src_bytes + b" ").hexdigest() in str(exc_info.value)
 
     # Contract validation for text-only and vision modes.
     pool_fp8 = ovis_pool.ContinuationPool.for_model(cfg_fp8, slots=2, pages=3, device=torch.device("meta"))
@@ -282,34 +313,11 @@ def test_ovis_ocr3_megakernel_cooperative_sm_contract(monkeypatch):
         monkeypatch.setattr(ovis_mg, "_compiled_blocks_per_sm", lambda _c, block_threads=128, b=bps: b)
         assert ovis_mg.optimal_num_ctas(torch.device("cpu"), 1, compiled=object()) == expected_ctas
 
-    # Cooperative capture registration records clamp_largest_axis + min_compute_sms=1 when policy tracking is active.
-    track_policies = getattr(_static_triton, "track_capture_cooperative_policies", None)
-    if track_policies is None:
-        policy_local = threading.local()
-
-        def _fallback_record_policy(function: int, policy: str) -> None:
-            stack = getattr(policy_local, "stack", None)
-            if stack:
-                stack[-1][int(function)] = policy
-
-        @contextmanager
-        def _fallback_track_policies():
-            entry: dict[int, str] = {}
-            policy_local.stack = [entry]
-            try:
-                yield entry
-            finally:
-                policy_local.stack.pop()
-
-        monkeypatch.setattr(_static_triton, "_CAPTURE_COOPERATIVE_POLICIES_LOCAL", policy_local, raising=False)
-        monkeypatch.setattr(_static_triton, "record_cooperative_grid_policy", _fallback_record_policy, raising=False)
-        track_policies = _fallback_track_policies
-
     fn_handle = 0x72C0
     monkeypatch.setattr(ovis_mg, "_compiled_cu_function_handle", lambda _c: fn_handle)
     monkeypatch.setattr(ovis_mg, "_compiled_blocks_per_sm", lambda _c, block_threads=128: 2)
 
-    with track_capture_min_compute_sms() as sm_tr, track_policies() as pol_tr:
+    with track_capture_min_compute_sms() as sm_tr, _static_triton.track_capture_cooperative_policies() as pol_tr:
         ovis_mg._record_megakernel_cooperative_capture(object(), 376)
     assert sm_tr["min_compute_sms"] == 1
     assert pol_tr == {fn_handle: "clamp_largest_axis"}
@@ -319,13 +327,105 @@ def test_ovis_ocr3_megakernel_cooperative_sm_contract(monkeypatch):
         ovis_mg._record_megakernel_cooperative_capture(object(), 96)
     assert sm_tr["min_compute_sms"] == 48
 
-    # Invalid negative num_ctas fails closed before launch.
+    # Invalid negative num_ctas and invalid page_table layouts fail closed before launch.
     dummy = torch.zeros(1, dtype=torch.int64)
-    with pytest.raises(ValueError, match="num_ctas must be nonnegative"):
+    res_b2 = torch.zeros((2, ovis_config.HIDDEN), dtype=torch.bfloat16)
+
+    def _call_mg(res, pt, num_ctas=0):
         ovis_mg._op_decode_megakernel_24l(
-            dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, 0,
+            res, dummy, dummy, pt, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, 0,
             dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy,
             dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy,
             *([dummy] * 12),
-            False, False, -1,
+            False, False, num_ctas,
         )
+
+    with pytest.raises(ValueError, match="num_ctas must be nonnegative"):
+        _call_mg(dummy, torch.zeros((1, 4), dtype=torch.int32), num_ctas=-1)
+    with pytest.raises(ValueError, match="contiguous int32 2D page_table"):
+        _call_mg(res_b2, torch.zeros((4,), dtype=torch.int32))
+    with pytest.raises(ValueError, match="contiguous int32 2D page_table"):
+        _call_mg(res_b2, torch.zeros((2, 8), dtype=torch.int32)[:, :4])
+    with pytest.raises(ValueError, match="contiguous int32 2D page_table"):
+        _call_mg(res_b2, torch.zeros((4, 2), dtype=torch.int32).t())
+    with pytest.raises(ValueError, match="contiguous int32 2D page_table"):
+        _call_mg(res_b2, torch.zeros((2, 4), dtype=torch.int64))
+    with pytest.raises(ValueError, match="contiguous int32 2D page_table"):
+        _call_mg(res_b2, torch.zeros((1, 4), dtype=torch.int32))
+
+
+def test_ovis_ocr3_cute_kernels_validation_and_precompile_contracts(monkeypatch):
+    # _op_vision_qkv_rope_split fails closed on non-float32 cos/sin, non-contiguous tensors, and wrong shapes/dtypes.
+    seq = 16
+    qkv = torch.zeros((seq, 2304), dtype=torch.bfloat16)
+    cos = torch.zeros((seq, 32), dtype=torch.float32)
+    sin = torch.zeros((seq, 32), dtype=torch.float32)
+    q_bf16 = torch.zeros((seq, 12, 64), dtype=torch.bfloat16)
+    k_bf16 = torch.zeros((seq, 12, 64), dtype=torch.bfloat16)
+    v_bf16 = torch.zeros((seq, 12, 64), dtype=torch.bfloat16)
+    q_fp8 = torch.zeros((seq, 12, 64), dtype=torch.float8_e4m3fn)
+    k_fp8 = torch.zeros((seq, 12, 64), dtype=torch.float8_e4m3fn)
+    v_fp8 = torch.zeros((seq, 12, 64), dtype=torch.float8_e4m3fn)
+
+    with pytest.raises(ValueError, match="contiguous float32 cos"):
+        ovis_ck.cute_vision_qkv_rope_split_fp8(qkv, cos.to(torch.bfloat16), sin, q_fp8, k_fp8, v_fp8)
+    with pytest.raises(ValueError, match="contiguous float32 sin"):
+        ovis_ck.cute_vision_qkv_rope_split(qkv, cos, sin.to(torch.bfloat16), q_bf16, k_bf16, v_bf16)
+    with pytest.raises(ValueError, match="contiguous float32 cos"):
+        ovis_ck.cute_vision_qkv_rope_split(qkv, cos.t().contiguous().t(), sin, q_bf16, k_bf16, v_bf16)
+    with pytest.raises(ValueError, match="contiguous float32 sin"):
+        ovis_ck.cute_vision_qkv_rope_split(qkv, cos, torch.zeros((seq, 16), dtype=torch.float32), q_bf16, k_bf16, v_bf16)
+    with pytest.raises(ValueError, match="contiguous torch.float8_e4m3fn q_out"):
+        ovis_ck.cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_bf16, k_fp8, v_fp8)
+
+    # validate_fp8_vision_attn_support rejects non-SM120 GPUs and missing FlashInfer symbols.
+    for cap in ((12, 1), (10, 3), (9, 0)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
+        with pytest.raises(ValueError, match="requires SM120"):
+            ovis_ck.validate_fp8_vision_attn_support(torch.device("cpu"))
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", SimpleNamespace())
+    with pytest.raises(RuntimeError, match="compile_sm120_fmha_fp8_ragged_kernel"):
+        ovis_ck.validate_fp8_vision_attn_support(torch.device("cpu"))
+
+    # precompile_all compiles both pos_cols=1 and pos_cols=3 for FP8 Q + FP8 KV and threads eps.
+    qk_calls: list[tuple] = []
+    rms_calls: list[tuple] = []
+    monkeypatch.setattr(ovis_ck, "_get_gdn_decode_fused", lambda _d: None)
+    monkeypatch.setattr(
+        ovis_ck,
+        "_get_qk_norm_mrope_kv",
+        lambda _d, kv_fp8, q_fp8, pos_cols, eps: qk_calls.append((kv_fp8, q_fp8, pos_cols, eps)),
+    )
+    monkeypatch.setattr(ovis_ck, "_get_attn_output_gate", lambda _d, _m: None)
+    monkeypatch.setattr(
+        ovis_ck,
+        "_get_residual_rmsnorm_mxfp8_1024",
+        lambda _d, add_r, emit_b, eps: rms_calls.append((add_r, emit_b, eps)),
+    )
+    monkeypatch.setattr(ovis_ck, "_get_vision_pos_rope", lambda _d: None)
+    monkeypatch.setattr(ovis_ck, "_get_vision_res_ln", lambda _d, _a, _m, _e: None)
+    monkeypatch.setattr(ovis_ck, "_get_vision_qkv_rope", lambda _d, _f: None)
+    monkeypatch.setattr(ovis_ck, "_get_vision_gelu_mxfp8", lambda _d: None)
+
+    ovis_ck.precompile_all(
+        torch.device("cpu"),
+        include_vision=False,
+        include_mxfp8=True,
+        include_fp8_vit=False,
+        kv_fp8=True,
+        eps=1e-5,
+    )
+    assert qk_calls == [
+        (True, False, 1, 1e-5),
+        (True, True, 1, 1e-5),
+        (True, False, 3, 1e-5),
+        (True, True, 3, 1e-5),
+    ]
+    assert rms_calls == [
+        (False, False, 1e-5),
+        (True, False, 1e-5),
+        (False, True, 1e-5),
+        (True, True, 1e-5),
+    ]

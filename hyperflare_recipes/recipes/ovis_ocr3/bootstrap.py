@@ -39,6 +39,7 @@ from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import release_unused
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
@@ -57,7 +58,10 @@ from .cute_decode_megakernel import (
     get_compiled_megakernel,
     megakernel_scratch_layout,
 )
-from .cute_kernels import precompile_all as precompile_cute_kernels
+from .cute_kernels import (
+    precompile_all as precompile_cute_kernels,
+    validate_fp8_vision_attn_support,
+)
 from .decoder import (
     DecoderScratch,
     PreparedDecoder,
@@ -75,32 +79,31 @@ def _default_parameters() -> OvisOCR3Parameters:
     return RECIPE.parameters
 
 
+PRECISION_SCOPES: dict[str, tuple[bool, bool, bool, bool, str]] = {
+    "llm-bf16kv-bf16vit": (True, False, False, False, "bfloat16"),
+    "llm-bf16kv-mxfp8vit": (True, True, False, False, "bfloat16"),
+    "llm-bf16kv-fp8vit": (True, True, False, True, "bfloat16"),
+    "llm-fp8kv-bf16vit": (True, False, False, False, "float8_e4m3fn"),
+    "llm-fp8kv-mxfp8vit": (True, True, False, False, "float8_e4m3fn"),
+    "llm-fp8kv-fp8vit": (True, True, False, True, "float8_e4m3fn"),
+    "llm-head-bf16kv-bf16vit": (True, False, True, False, "bfloat16"),
+    "llm-head-bf16kv-mxfp8vit": (True, True, True, False, "bfloat16"),
+    "llm-head-bf16kv-fp8vit": (True, True, True, True, "bfloat16"),
+    "llm-head-fp8kv-bf16vit": (True, False, True, False, "float8_e4m3fn"),
+    "llm-head-fp8kv-mxfp8vit": (True, True, True, False, "float8_e4m3fn"),
+    "llm-head-fp8kv-fp8vit": (True, True, True, True, "float8_e4m3fn"),
+}
+
+
 def resolve_precision(params: OvisOCR3Parameters) -> tuple[bool, bool, bool, bool, str]:
     """Map --online-mxfp8 + --online-mxfp8-scope to (llm_mxfp8, vit_mxfp8, head_mxfp8, fp8_vit_attn, kv_dtype)."""
     if not params.online_mxfp8.enabled:
         return False, False, False, False, "bfloat16"
-    scope = params.online_mxfp8.scope or "bf16kv"
-    if scope == "bf16kv":
-        return True, True, False, False, "bfloat16"
-    if scope == "bf16kv-fp8vit":
-        return True, True, False, True, "bfloat16"
-    if scope == "all":
-        return True, True, False, False, "float8_e4m3fn"
-    if scope == "all-head":
-        return True, True, True, False, "float8_e4m3fn"
-    if scope == "all-head-bf16kv":
-        return True, True, True, False, "bfloat16"
-    if scope == "all-head-bf16kv-fp8vit":
-        return True, True, True, True, "bfloat16"
-    if scope == "all-head-fp8kv-fp8vit":
-        return True, True, True, True, "float8_e4m3fn"
-    if scope == "all-head-fp8kv-bf16vit":
-        return True, False, True, False, "float8_e4m3fn"
-    if scope == "all-head-bf16kv-bf16vit":
-        return True, False, True, False, "bfloat16"
-    if scope == "llm-only":
-        return True, False, False, False, "bfloat16"
-    raise ValueError(f"unsupported ovis_ocr3 online_mxfp8 scope: {scope!r}")
+    scope = params.online_mxfp8.scope or params.online_mxfp8.default_scope
+    resolved = PRECISION_SCOPES.get(scope)
+    if resolved is None:
+        raise ValueError(f"unsupported ovis_ocr3 online_mxfp8 scope: {scope!r}")
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -155,6 +158,8 @@ def prepare(
     torch.cuda.set_device(device)
 
     llm_mxfp8, vit_mxfp8, head_mxfp8, fp8_vit_attn, kv_dtype = resolve_precision(config.parameters)
+    if fp8_vit_attn and config.vision:
+        validate_fp8_vision_attn_support(device)
     model_config = OvisOCR3Config.load(
         snapshot,
         vision=config.vision,
@@ -174,6 +179,7 @@ def prepare(
         include_mxfp8=(llm_mxfp8 or vit_mxfp8),
         include_fp8_vit=(fp8_vit_attn and config.vision),
         kv_fp8=kv_fp8_flag,
+        eps=model_config.rms_norm_eps,
     )
 
     with core_storage.transient():
@@ -302,14 +308,15 @@ def prepare(
     prefills = prefill_capacities(config.prefill_chunk_size)
     batches = batch_capacities(config.max_active)
 
-    # Dedicated per-batch scratch tensors for B <= MEGAKERNEL_SERVE_MAX_BATCH (1) so switching
-    # between decode capacities never aliases live accumulators or ring barrier state.
+    # Persistent zero-initialized per-batch workspace for B <= MEGAKERNEL_SERVE_MAX_BATCH (1).
+    # Holds the 3-slot cooperative ring barrier counter/slot and split-K FP32 accumulators that
+    # must start zeroed across launches (never placed in export_zero_ranges).
     megakernel_scratches: dict[int, torch.Tensor] = {}
     if weights.stacked_llm is not None:
         mg_batches = [b for b in batches if 1 <= b <= MEGAKERNEL_SERVE_MAX_BATCH]
         for b in mg_batches:
             n_bytes = megakernel_scratch_layout(b)["total_bytes"]
-            megakernel_scratches[b] = torch.zeros(n_bytes, dtype=torch.uint8, device=device)
+            megakernel_scratches[b] = persistent_zeros((n_bytes,), torch.uint8, device)
             get_compiled_megakernel(device, b, llm_mxfp8, kv_fp8_flag, blocks)
 
     terminal_caps = set(
@@ -381,7 +388,7 @@ def prepare(
                 fields = (*forward_inputs, *(vision_prefill.buffers() if vision_prefill is not None else ()))
                 add(name, forward, graph_kind, 1, capacity, fields, False)
 
-        # Decode graphs (B=1..8 -> Persistent 24L Megakernel; B=16..128 -> Fused GDN Decode + TC-GEMV/TMA)
+        # Decode graphs (B=1 -> Persistent 24L Megakernel; B>=2 -> Fused GDN Decode + TC-GEMV/TMA)
         for capacity in reversed(batches):
             name = f"decode{capacity}"
             m = Metadata.allocate(capacity, capacity, blocks, device)
@@ -526,6 +533,8 @@ def prepare(
         compile_kinds=("prefill", "terminal_prefill", "decode", "resume", "vision", "init", "restore", "snapshot"),
     )
     session.freeze()
+    for scr in megakernel_scratches.values():
+        scr.zero_()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
     release_unused()
@@ -587,7 +596,6 @@ def prepare(
     )
 
     disposable = [arena.tensor]
-    disposable.extend(megakernel_scratches.values())
     if vision_state is not None:
         disposable.append(vision_state.arena)
     for forward in forwards.values():
