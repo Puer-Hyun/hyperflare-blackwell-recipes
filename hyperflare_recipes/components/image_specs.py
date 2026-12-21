@@ -171,6 +171,8 @@ def _extract_qwen(_image, model):
         "position_side": 48,
         "image_token_id": model["image_token_id"],
         "video_token_id": model["video_token_id"],
+        # Qwen3-VL / Qwen3.5 video defaults (2 fps, 4..768 frames, 64*32^2..768*32^2 pixels);
+        # temporal_patch_size=2 is validated against checkpoint configs.
         "temporal_patch_size": 2,
         "video_fps": 2.0,
         "video_min_frames": 4,

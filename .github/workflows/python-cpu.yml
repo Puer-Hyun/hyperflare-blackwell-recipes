@@ -179,6 +179,7 @@ jobs:
             tests/components/test_grammar_delivery_wiring.py \
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
+            tests/components/test_packed_and_mixed_batch.py \
             tests/components/test_paged_batch_verify_pack.py \
             tests/components/test_paged_nvfp4_contracts.py \
             tests/components/test_pin_sparse_index_planes.py \
@@ -294,6 +295,7 @@ jobs:
             tests/recipes/test_qwen4_tether.py \
             tests/recipes/test_qwen38_dense_dflash.py \
             tests/recipes/test_qwen38_dense_variants.py \
+            tests/recipes/test_qwen38_dense_vision.py \
             tests/recipes/test_qwen38_dense_weights.py
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_dflash2.py -k "draft_snapshot or dflash2_geometry_import"

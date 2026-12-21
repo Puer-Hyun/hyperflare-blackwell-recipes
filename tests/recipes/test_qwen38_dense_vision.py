@@ -417,7 +417,9 @@ def test_dense_vision_state_arena_geometry_and_injection():
     state.inject(SimpleNamespace(token_ids=tokens), hidden)
     assert torch.all(hidden[[0, 3]] == 7.0)
     assert torch.all(hidden[1] == 5.0) and torch.all(hidden[2] == 3.0)
-    # Out-of-range index or mismatched generation is rejected before injection.
+    # Non-visual token ID at a visual slot, out-of-range index, or mismatched generation is rejected before injection.
+    bad_tokens = torch.tensor([11, 11, VIDEO_TOKEN_ID, 12], dtype=torch.int64)
+    assert not state.validate_prefill(bad_tokens, lengths).item()
     prefill.vision_token_indices[1] = 2
     assert not state.validate_prefill(tokens, lengths).item()
     prefill.vision_token_indices[1] = 1
