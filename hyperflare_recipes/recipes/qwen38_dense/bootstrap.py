@@ -78,7 +78,7 @@ from .decoder import PreparedDecoder, Scratch
 from .frontend import chat_template_asset, chat_template_patch
 from .pool import ContinuationPool, continuation_layout, page_bytes
 from .vision_state import (
-    FEATURES, IMAGE_TOKEN_ID, PreparedVisionGeneration, VisionInputs, vision_math_mode,
+    FEATURES, IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, PreparedVisionGeneration, VisionInputs, vision_math_mode,
 )
 from .weights import ModelWeights
 from .dflash import SpeculativePreparation
@@ -439,7 +439,8 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                 max(config.prefill_chunk_size, config.mixed_max_tokens), device
             )
             vision_state = VisionState(inputs, vision_prefill, requests, image_token=IMAGE_TOKEN_ID,
-                features=FEATURES, hidden=weights.config.hidden, image_slots=config.image_concurrency)
+                video_token=VIDEO_TOKEN_ID, features=FEATURES, hidden=weights.config.hidden,
+                image_slots=config.image_concurrency)
         buffers = dict(inputs.buffers(), **commands.buffers(),
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,

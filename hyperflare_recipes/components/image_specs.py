@@ -171,6 +171,12 @@ def _extract_qwen(_image, model):
         "position_side": 48,
         "image_token_id": model["image_token_id"],
         "video_token_id": model["video_token_id"],
+        "temporal_patch_size": 2,
+        "video_fps": 2.0,
+        "video_min_frames": 4,
+        "video_max_frames": 768,
+        "video_min_pixels": 65536,
+        "video_max_pixels": 786432,
     }
 
 

@@ -114,7 +114,9 @@ def qwen_source():
 def test_image_metadata_is_a_tight_consumed_contract():
     processor, model = qwen_source()
     assert image_settings(processor, model, QWEN38_IMAGE_SPEC) == {"qwen": dict(min_pixels=65536,
-        max_pixels=16777216, position_side=48, image_token_id=248056, video_token_id=248057)}
+        max_pixels=16777216, position_side=48, image_token_id=248056, video_token_id=248057,
+        temporal_patch_size=2, video_fps=2.0, video_min_frames=4, video_max_frames=768,
+        video_min_pixels=65536, video_max_pixels=786432)}
     for key, value in (("do_resize", False), ("patch_size", 14), ("rescale_factor", 1.)):
         changed = {**processor, key: value}
         with pytest.raises(ValueError, match="unsupported"):
