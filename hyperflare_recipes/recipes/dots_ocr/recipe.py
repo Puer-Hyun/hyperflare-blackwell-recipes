@@ -6,11 +6,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
-from ignition.parameters import RecipeParameters, VisionParameters
+from ignition.parameters import ParameterContext, RecipeParameters, VisionParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import NativeDenseActivationsParameters, OnlineMXFP8Parameters
@@ -22,6 +22,9 @@ VISION_INPUT_BYTES = 32_768 * 1176 * 4 + (1 << 20)
 # 42-layer BF16 vision tower + patch_embed + merger (~2.52 GB).
 VISION_TOWER_BYTES = 2_524_200_000
 VISION_BYTES = VISION_TOWER_BYTES + VISION_INPUT_BYTES
+# Unit-scale FP8 E4M3 KV halves each 128-token page and its continuation partial-page copy.
+_FP8_KV_SCOPES = frozenset(("all", "all-head", "llm-only"))
+_FP8_KV_PAGE_SAVINGS = 1_835_008
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,18 @@ class DotsOCRParameters(RecipeParameters):
         supported_scopes=("all", "all-head", "bf16kv", "all-head-bf16kv", "bf16kv-fp8vit", "all-head-bf16kv-fp8vit", "llm-only"),
         default_scope="bf16kv-fp8vit",
     )
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        if (
+            self.online_mxfp8.enabled
+            and (self.online_mxfp8.scope or self.online_mxfp8.default_scope) in _FP8_KV_SCOPES
+        ):
+            costs = replace(
+                costs,
+                page_bytes=costs.page_bytes - _FP8_KV_PAGE_SAVINGS,
+                state_row_bytes=costs.state_row_bytes - _FP8_KV_PAGE_SAVINGS,
+            )
+        return super().adjust_rank_costs(costs, context)
 
 
 def prepare(
@@ -67,7 +82,8 @@ def usage(prepared):
 RECIPE = Recipe(
     name="dots_ocr",
     served_model_name="dots.mocr",
-    # Verified from upstream dots.mocr parser defaults
+    # The Hugging Face model card (https://huggingface.co/dots-studio/dots.mocr) omits
+    # explicit sampling defaults and directs document parsing to upstream `dots_mocr/parser.py`
     # (https://github.com/rednote-hilab/dots.mocr/blob/master/dots_mocr/parser.py):
     # temperature=0.1, top_p=1.0; remaining sampling parameters keep neutral defaults.
     sampling_defaults=SamplingDefaults(
@@ -88,7 +104,7 @@ RECIPE = Recipe(
             revision="6f8b484f2b2ab8f8fb7817ca41b38958776ca9aa",
             architecture="DotsOCRForCausalLM",
             stored_bytes=6_078_358_528,
-            device_bytes=6_078_358_528,
+            device_bytes=6_078_358_528 - VISION_TOWER_BYTES,
             expansion_bytes=2 << 30,
         ),
     ),
@@ -101,7 +117,6 @@ RECIPE = Recipe(
         vision=VisionParameters(separable_encoder=True),
     ),
     verification_rows=0,
-    benchmark_world_sizes=(1,),
     max_images=8,
     image_bytes=32 << 20,
     ranks=MappingProxyType({

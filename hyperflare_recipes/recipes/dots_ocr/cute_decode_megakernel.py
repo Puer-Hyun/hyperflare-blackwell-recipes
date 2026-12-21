@@ -67,6 +67,7 @@ from b12x.quantization.mxfp8._fused_act_mxfp8 import (
     _shfl_xor_f32,
     _unpack_bf16x2_to_f32x2,
 )
+from hyperflare_recipes.components import sm103_projection
 
 # Fixed Dots.OCR Qwen2.5-1.5B architecture constants.
 NUM_LAYERS = 28
@@ -1430,12 +1431,15 @@ def supports_decode_megakernel(
     compiled: object | None = None,
     blocks_per_sm: int | None = None,
 ) -> bool:
-    """Return True when active SM residency and occupancy satisfy the cooperative floor."""
-    if device.type != "cuda":
+    """Return True on SM120/SM121 when active SM residency and occupancy satisfy the cooperative floor."""
+    resolved = torch.device(device)
+    if resolved.type != "cuda":
+        return False
+    if sm103_projection.is_sm103(resolved) or torch.cuda.get_device_capability(resolved)[0] != 12:
         return False
     if not (1 <= int(batch_size) <= MEGAKERNEL_MAX_BATCH):
         return False
-    active_sms = int(get_active_sm_count(device))
+    active_sms = int(get_active_sm_count(resolved))
     if active_sms < MEGAKERNEL_MIN_COMPUTE_SMS:
         return False
     resolved_bps = blocks_per_sm

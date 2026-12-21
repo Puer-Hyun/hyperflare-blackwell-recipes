@@ -50,12 +50,29 @@ from b12x.quantization.mxfp8._fused_act_mxfp8 import (
     _shfl_xor_u32,
     _unpack_bf16x2_to_f32x2,
 )
+from hyperflare_recipes.components import sm103_projection
 
 _UE8M0_ONE = 0x7F
 _UE8M0_ONE_X4 = 0x7F7F7F7F
 
 _LOCK = threading.RLock()
 _CACHE: dict[tuple[Any, ...], object] = {}
+
+
+def supports_sm12x_fused_mxfp8(device: torch.device) -> bool:
+    """Return True on SM120/SM121 GPUs where QuantizedProjection accepts pre-encoded MXFP8 rows."""
+    resolved = torch.device(device)
+    if resolved.type != "cuda" or sm103_projection.is_sm103(resolved):
+        return False
+    return torch.cuda.get_device_capability(resolved)[0] == 12
+
+
+def supports_sm120_fp8_vit_attn(device: torch.device) -> bool:
+    """Return True on SM120 GPUs supported by FlashInfer SM120 FP8 ragged FMHA."""
+    resolved = torch.device(device)
+    if resolved.type != "cuda":
+        return False
+    return torch.cuda.get_device_capability(resolved) == (12, 0)
 
 
 def _ptr(t: torch.Tensor, ctype, align: int = 16):
@@ -543,6 +560,33 @@ def cute_vision_qkv_rope_split_fp8(
     _op_vision_qkv_rope_split_fp8(qkv, cos, sin, q_out, k_out, v_out)
 
 
+def _normalize_cuda_device(device: torch.device) -> torch.device:
+    resolved = torch.device(device)
+    if resolved.type == "cuda" and resolved.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return resolved
+
+
+def _get_vision_sm120_fp8_attn_kernel(device: torch.device):
+    """Compile or fetch the cached SM120 FP8 ragged FMHA kernel shared by prewarm and capture."""
+    from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
+
+    return compile_sm120_fmha_fp8_ragged_kernel(
+        in_dtype=torch.float8_e4m3fn,
+        out_dtype=torch.bfloat16,
+        num_qo_heads=12,
+        num_kv_heads=12,
+        head_dim=128,
+        is_causal=False,
+        kv_tile=128,
+        q_tile=128,
+        device=_normalize_cuda_device(device),
+        with_lse=False,
+        balanced_scheduler=False,
+        enable_skip_softmax=False,
+    )
+
+
 @torch.library.custom_op("flare_dots::vision_sm120_fp8_attn", mutates_args=("out",))
 def _op_vision_sm120_fp8_attn(
     q_fp8: torch.Tensor,
@@ -552,20 +596,32 @@ def _op_vision_sm120_fp8_attn(
     out: torch.Tensor,
     max_seqlen: int,
 ) -> None:
-    from flashinfer.attention.cute_dsl import sm120_fmha
-
-    sm120_fmha.sm120_fmha_fp8_ragged_prefill(
+    if k_fp8.shape[0] == 0:
+        out.zero_()
+        return
+    cu_i32 = cu_seqlens if cu_seqlens.dtype == torch.int32 else cu_seqlens.to(torch.int32)
+    kernel_fn = _get_vision_sm120_fp8_attn_kernel(q_fp8.device)
+    sm_scale = (1.0 / math.sqrt(128.0)) / (VISION_FP8_QK_SCALE * VISION_FP8_QK_SCALE)
+    scale_log2 = Float32(sm_scale * math.log2(math.e))
+    output_scale = Float32(1.0 / VISION_FP8_V_SCALE)
+    # `use_pdl` is a runtime-dynamic bool parameter in the compiled TVM-FFI kernel;
+    # invoking the same cached kernel returned by `precompile_all` guarantees zero lazy JIT.
+    kernel_fn(
         q_fp8,
         k_fp8,
         v_fp8,
         out,
-        cu_seqlens,
-        cu_seqlens,
-        max_seqlen_q=max_seqlen,
-        is_causal=False,
-        sm_scale=(1.0 / math.sqrt(128.0)) / (VISION_FP8_QK_SCALE * VISION_FP8_QK_SCALE),
-        v_scale=1.0 / VISION_FP8_V_SCALE,
-        enable_pdl=True,
+        None,
+        scale_log2,
+        output_scale,
+        None,
+        None,
+        cu_i32,
+        None,
+        cu_i32,
+        Int32(max_seqlen),
+        True,
+        None,
     )
 
 
@@ -1283,19 +1339,4 @@ def precompile_all(
         _get_residual_rmsnorm_mxfp8(device, True, 1e-6)
     if include_fp8_vit:
         _get_vision_qkv_rope_split_fp8(device)
-        from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
-
-        compile_sm120_fmha_fp8_ragged_kernel(
-            in_dtype=torch.float8_e4m3fn,
-            out_dtype=torch.bfloat16,
-            num_qo_heads=12,
-            num_kv_heads=12,
-            head_dim=128,
-            is_causal=False,
-            kv_tile=128,
-            q_tile=128,
-            device=device,
-            with_lse=False,
-            balanced_scheduler=False,
-            enable_skip_softmax=False,
-        )
+        _get_vision_sm120_fp8_attn_kernel(device)

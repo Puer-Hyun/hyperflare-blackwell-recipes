@@ -18,6 +18,7 @@ from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, Pre
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
+from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 from hyperflare_recipes.components.prompt_logprobs import terminal_prefill_capacities
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.components.capacity import (
@@ -52,12 +53,15 @@ from .config import (
 )
 from .contract import prepare as prepare_contract
 from .cute_decode_megakernel import (
-    MEGAKERNEL_MAX_BATCH,
     get_compiled_megakernel,
     megakernel_scratch_layout,
     supports_decode_megakernel,
 )
-from .cute_kernels import precompile_all as precompile_cute_kernels
+from .cute_kernels import (
+    precompile_all as precompile_cute_kernels,
+    supports_sm120_fp8_vit_attn,
+    supports_sm12x_fused_mxfp8,
+)
 from .decoder import DecoderScratch, PreparedDecoder, build_rope_tables
 from .frontend import FRONTEND, prepare as prepare_frontend_settings, runtime_assets
 from .pool import ContinuationPool, continuation_layout, page_bytes
@@ -90,6 +94,28 @@ def _resolve_precision(params: DotsOCRParameters) -> tuple[bool, bool, bool, boo
     if scope == "llm-only":
         return True, False, False, False, "float8_e4m3fn"
     raise ValueError(f"unsupported dots_ocr online_mxfp8 scope: {scope!r}")
+
+
+def _resolve_device_precision(
+    params: DotsOCRParameters,
+    device: torch.device,
+    *,
+    vision: bool,
+) -> tuple[bool, bool, bool, bool, str]:
+    """Resolve precision flags and gate SM120-only FP8 vision attention cleanly at admission."""
+    llm_mxfp8, vit_mxfp8, head_mxfp8, fp8_vit_attn, kv_dtype = _resolve_precision(params)
+    if not vision:
+        fp8_vit_attn = False
+    elif fp8_vit_attn and not supports_sm120_fp8_vit_attn(device):
+        if params.online_mxfp8.scope is not None:
+            cap = torch.cuda.get_device_capability(device) if device.type == "cuda" else (0, 0)
+            raise ValueError(
+                f"dots_ocr --online-mxfp8-scope {params.online_mxfp8.scope!r} requires SM120 "
+                f"(compute capability 12.0) for FP8 vision attention; got SM{cap[0]}{cap[1]}. "
+                "Use --online-mxfp8-scope bf16kv or omit --online-mxfp8-scope."
+            )
+        fp8_vit_attn = False
+    return llm_mxfp8, vit_mxfp8, head_mxfp8, fp8_vit_attn, kv_dtype
 
 
 @dataclass(frozen=True)
@@ -143,7 +169,9 @@ def prepare(
     device = torch.device("cuda", config.device)
     torch.cuda.set_device(device)
 
-    llm_mxfp8, vit_mxfp8, head_mxfp8, fp8_vit_attn, kv_dtype = _resolve_precision(config.parameters)
+    llm_mxfp8, vit_mxfp8, head_mxfp8, fp8_vit_attn, kv_dtype = _resolve_device_precision(
+        config.parameters, device, vision=config.vision
+    )
     model_config = DotsOCRConfig.load(
         snapshot,
         online_mxfp8=llm_mxfp8,
@@ -157,7 +185,7 @@ def prepare(
     precompile_cute_kernels(
         device,
         max_pos=config.context,
-        include_mxfp8=(llm_mxfp8 or vit_mxfp8),
+        include_mxfp8=(llm_mxfp8 or vit_mxfp8) and supports_sm12x_fused_mxfp8(device),
         include_fp8_vit=(fp8_vit_attn and config.vision),
     )
 
@@ -286,20 +314,15 @@ def prepare(
     forwards, signatures = {}, {}
     prefills = prefill_capacities(config.prefill_chunk_size)
     batches = batch_capacities(config.max_active)
-    # Give each megakernel batch capacity its own scratch tensor so switching decode batch
-    # graphs never aliases nonzero buffers over another batch size's FP32 accumulators or barrier slots.
-    megakernel_scratches: dict[int, torch.Tensor] = {}
-    if weights.stacked_mxfp8 is not None:
-        mg_batches = [b for b in batches if 1 <= b <= MEGAKERNEL_MAX_BATCH]
+    # Persistent zero-initialized scratch for the B=1 28-layer cooperative decode megakernel
+    # (holds the 3-slot ring cooperative barrier and split-K FP32 accumulators; never disposable).
+    megakernel_scratch: torch.Tensor | None = None
+    if weights.stacked_mxfp8 is not None and 1 in batches and supports_decode_megakernel(device, 1):
         kv_fp8_flag = kv_dtype == "float8_e4m3fn"
-        for b in mg_batches:
-            if not supports_decode_megakernel(device, b):
-                continue
-            compiled_mg, _ = get_compiled_megakernel(device, b, kv_fp8_flag, config.context, blocks)
-            if not supports_decode_megakernel(device, b, compiled=compiled_mg):
-                continue
-            n_bytes = megakernel_scratch_layout(b)["total_bytes"]
-            megakernel_scratches[b] = torch.zeros(n_bytes, dtype=torch.uint8, device=device)
+        compiled_mg, _ = get_compiled_megakernel(device, 1, kv_fp8_flag, config.context, blocks)
+        if supports_decode_megakernel(device, 1, compiled=compiled_mg):
+            n_bytes = megakernel_scratch_layout(1)["total_bytes"]
+            megakernel_scratch = torch.zeros(n_bytes, dtype=torch.uint8, device=device)
     terminal_caps = set(
         terminal_prefill_capacities(prefills, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"))
     )
@@ -386,7 +409,7 @@ def prepare(
                 name=name,
                 vision_state=None,
                 sample=True,
-                megakernel_scratch=megakernel_scratches.get(capacity),
+                megakernel_scratch=megakernel_scratch if capacity == 1 else None,
             )
             batch = PreparedBatch(inputs, requests, m, mode="decode", shard=weights.shard, pool=pool)
             forward = PreparedGeneration(
@@ -488,8 +511,8 @@ def prepare(
     def materialize():
         if vision_inputs is not None:
             vision_inputs.vision_slot.fill_(-1)
-        for scr in megakernel_scratches.values():
-            scr.zero_()
+        if megakernel_scratch is not None:
+            megakernel_scratch.zero_()
         pool.clear_for_preparation()
 
     vision_names = tuple(f"vision{c}" for c in reversed(patches) if f"vision{c}" in forwards)
@@ -505,6 +528,7 @@ def prepare(
         collective=None,
         coordinator=None,
         compile_decoder=config.compile_decoder,
+        compile_options=pdl_compile_options(device),
         progress=progress,
         cache_root=config.kernel_cache,
         retain_graphs=config.retain_graphs,
@@ -513,6 +537,8 @@ def prepare(
         compile_kinds=("prefill", "terminal_prefill", "decode", "resume", "vision", "init", "restore", "snapshot"),
     )
     session.freeze()
+    if megakernel_scratch is not None:
+        megakernel_scratch.zero_()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
     release_unused()
@@ -574,8 +600,9 @@ def prepare(
         **({} if vision_state is None else {"vision_feature_bytes": vision_state.arena.nbytes}),
     )
 
+    # Keep `megakernel_scratch` persistent (never in `export_zero_ranges`): its 3-slot cooperative
+    # ring barrier and split-K FP32 accumulators are read-before-write persistent state zeroed above.
     disposable = [arena.tensor]
-    disposable.extend(megakernel_scratches.values())
     if vision_state is not None:
         disposable.append(vision_state.arena)
     for forward in forwards.values():
@@ -614,7 +641,7 @@ def prepare(
             vision_inputs,
             vision_prefill,
             vision_state,
-            tuple(megakernel_scratches.values()),
+            megakernel_scratch,
             tuple(vision_owners),
         ),
     )

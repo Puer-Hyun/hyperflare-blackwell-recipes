@@ -23,6 +23,8 @@ from .config import (
     VIDEO_TOKEN_ID,
 )
 
+# Matches dots-studio/dots.mocr/generation_config.json (`eos_token_id`:
+# `<|endoftext|>`, `<|assistant|>`, `<|endofassistant|>`).
 EOS_TOKEN_IDS = (151643, 151672, 151673)
 
 FRONTEND = dict(
@@ -63,6 +65,16 @@ def prepare(snapshot: Path, *, vision: bool = True, max_pixels: int = MAX_PIXELS
         actual = tokenizer.token_to_id(token)
         if actual != expected_id:
             raise ValueError(f"dots_ocr tokenizer {token!r} has id {actual!r}, expected {expected_id}")
+    gen_config_path = snapshot / "generation_config.json"
+    if not gen_config_path.is_file():
+        raise ValueError("dots_ocr requires generation_config.json to verify eos_token_id")
+    gen_config = json.loads(gen_config_path.read_text())
+    raw_eos = gen_config.get("eos_token_id")
+    actual_eos = (raw_eos,) if isinstance(raw_eos, int) else tuple(raw_eos) if isinstance(raw_eos, list) else None
+    if actual_eos != EOS_TOKEN_IDS:
+        raise ValueError(
+            f"dots_ocr generation_config.json eos_token_id={raw_eos!r} != expected {list(EOS_TOKEN_IDS)!r}"
+        )
     settings = prepare_frontend(snapshot, eos_token_ids=list(EOS_TOKEN_IDS))
     if vision:
         image = json.loads((snapshot / "preprocessor_config.json").read_text())
@@ -105,10 +117,12 @@ def runtime_assets(snapshot: Path) -> dict[str, dict[str, str]]:
     patched = raw_template.replace(wrapped, "<|imgpad|>", 1)
     # Mark prefix-caching turn boundaries after each closed message envelope.
     for old, new in (
-        ("'<|endofsystem|>\\n' }}", "'<|endofsystem|>\\n' }}{%- mark -%}"),
+        ("'<|endofsystem|>\n' }}", "'<|endofsystem|>\n' }}{%- mark -%}"),
         ("'<|endofuser|>' }}", "'<|endofuser|>' }}{%- mark -%}"),
         ("'<|endofassistant|>' }}", "'<|endofassistant|>' }}{%- mark -%}"),
     ):
+        if old not in patched:
+            raise ValueError(f"dots_ocr chat_template.json does not contain expected message-end marker {old!r}")
         patched = patched.replace(old, new)
     return {
         "tokenizer": verified_file_asset(snapshot / "tokenizer.json"),

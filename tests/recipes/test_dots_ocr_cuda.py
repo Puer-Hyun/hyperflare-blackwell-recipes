@@ -27,6 +27,8 @@ from hyperflare_recipes.recipes.dots_ocr.cute_kernels import (
     cute_vision_patch_and_rope2d,
     cute_vision_qkv_rope_split,
     cute_vision_qkv_rope_split_fp8,
+    cute_vision_sm120_fp8_attn,
+    precompile_all as precompile_cute_kernels,
 )
 from hyperflare_recipes.recipes.dots_ocr.decoder import build_rope_tables
 from hyperflare_recipes.recipes.dots_ocr.weights import StackedMXFP8LLMWeights
@@ -604,3 +606,65 @@ def test_dots_ocr_auxiliary_cute_kernels_parity():
     assert torch.equal(sr_act, ref_q.scale_rows.view(torch.uint8))
     assert torch.equal(sm_act, mxfp8.dense_scale_storage(ref_q.scale_mma).view(torch.uint8))
     assert torch.allclose(q_act.float(), ref_q.values.float(), atol=0.5, rtol=0.05)
+
+
+def test_vision_sm120_fp8_attn_prewarm_and_parity():
+    from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
+
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("SM120 FP8 ragged FMHA requires compute capability 12.0")
+
+    # 1. Verify precompile_all(..., include_fp8_vit=True) warms the exact cached kernel used at serve time.
+    compile_sm120_fmha_fp8_ragged_kernel.cache_clear()
+    precompile_cute_kernels(device, max_pos=512, include_mxfp8=True, include_fp8_vit=True)
+    after_prewarm = compile_sm120_fmha_fp8_ragged_kernel.cache_info()
+    assert after_prewarm.misses == 1
+
+    gen = torch.Generator(device=device).manual_seed(2026)
+    cap = 256
+    qkv = (0.3 * torch.randn((cap, 4608), generator=gen, device=device)).to(torch.bfloat16)
+    positions = torch.randint(0, 32, (cap, 2), generator=gen, device=device, dtype=torch.int64)
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, dtype=torch.float32, device=device) / 64.0))
+    angles = torch.cat([positions[:, 0:1].float() * inv_freq, positions[:, 1:2].float() * inv_freq], dim=-1)
+    cos = angles.cos().contiguous()
+    sin = angles.sin().contiguous()
+
+    q_fp8 = torch.empty((cap, 12, 128), dtype=torch.float8_e4m3fn, device=device)
+    k_fp8 = torch.empty((cap, 12, 128), dtype=torch.float8_e4m3fn, device=device)
+    v_fp8 = torch.empty((cap, 12, 128), dtype=torch.float8_e4m3fn, device=device)
+    cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_fp8, k_fp8, v_fp8)
+
+    # 2. Check full-capacity (count == cap) and padded (count < cap) parity vs FP32 SDPA reference.
+    for count in (cap, 137):
+        cu = torch.tensor([0, count], dtype=torch.int32, device=device)
+        out = torch.zeros((cap, 12, 128), dtype=torch.bfloat16, device=device)
+        cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, out, cap)
+        torch.cuda.synchronize(device)
+
+        q_ref = (q_fp8[:count].float() / VISION_FP8_QK_SCALE).transpose(0, 1).unsqueeze(0)
+        k_ref = (k_fp8[:count].float() / VISION_FP8_QK_SCALE).transpose(0, 1).unsqueeze(0)
+        v_ref = (v_fp8[:count].float() / VISION_FP8_V_SCALE).transpose(0, 1).unsqueeze(0)
+        ref = F.scaled_dot_product_attention(q_ref, k_ref, v_ref, is_causal=False)[0].transpose(0, 1)
+
+        cos_sim = F.cosine_similarity(out[:count].float().flatten(), ref.flatten(), dim=0).item()
+        max_diff = (out[:count].float() - ref).abs().max().item()
+        assert torch.isfinite(out).all()
+        assert cos_sim > 0.999, f"count={count}: cosine={cos_sim}, max_diff={max_diff}"
+        assert max_diff < 0.08, f"count={count}: max_diff={max_diff}"
+        if count < cap:
+            assert (out[count:] == 0).all(), "padded rows beyond count must remain zero"
+
+    # 3. Check invalid/empty upload case (cu == [0, 0] with nonzero capacity) leaves out zero & finite.
+    cu_empty = torch.tensor([0, 0], dtype=torch.int32, device=device)
+    out_empty = torch.zeros((cap, 12, 128), dtype=torch.bfloat16, device=device)
+    cute_vision_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu_empty, out_empty, cap)
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out_empty).all()
+    assert (out_empty == 0).all()
+
+    # 4. Zero lazy recompilations occurred during the three ragged attention launches.
+    after_runs = compile_sm120_fmha_fp8_ragged_kernel.cache_info()
+    assert after_runs.misses == after_prewarm.misses == 1
+    assert after_runs.hits >= after_prewarm.hits + 3

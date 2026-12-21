@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -18,12 +18,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from b12x.gemm.blockscaled import MXFP8LinearWeight
 from hyperflare_recipes.parameters import OnlineMXFP8Parameters
 from hyperflare_recipes.recipes import aliases, resolve
 from hyperflare_recipes.recipes.dots_ocr import contract as dots_contract
 from hyperflare_recipes.recipes.dots_ocr import cute_decode_megakernel as mg
+from hyperflare_recipes.recipes.dots_ocr import cute_kernels as ck
 from hyperflare_recipes.recipes.dots_ocr import frontend as dots_frontend
-from hyperflare_recipes.recipes.dots_ocr.bootstrap import PreparationConfig, _resolve_precision
+from hyperflare_recipes.recipes.dots_ocr.bootstrap import (
+    PreparationConfig,
+    _resolve_device_precision,
+    _resolve_precision,
+)
 from hyperflare_recipes.recipes.dots_ocr.config import (
     DotsOCRConfig,
     FEATURES_PER_REQUEST,
@@ -36,7 +42,13 @@ from hyperflare_recipes.recipes.dots_ocr.config import (
     VIDEO_TOKEN_ID,
 )
 from hyperflare_recipes.recipes.dots_ocr.pool import continuation_layout, page_bytes
-from hyperflare_recipes.recipes.dots_ocr.recipe import DotsOCRParameters, RECIPE
+from hyperflare_recipes.recipes.dots_ocr.recipe import (
+    DotsOCRParameters,
+    RECIPE,
+    VISION_BYTES,
+    VISION_SLOT_BYTES,
+    VISION_TOWER_BYTES,
+)
 from ignition import planning
 from ignition.parameters import VisionParameters
 from ignition.preparation import runtime_core_pb2 as pb
@@ -86,6 +98,9 @@ def _write_fake_snapshot(snapshot: Path) -> None:
 
     snapshot.mkdir(parents=True, exist_ok=True)
     (snapshot / "config.json").write_text(json.dumps(_sample_config_dict()))
+    (snapshot / "generation_config.json").write_text(
+        json.dumps({"max_length": 32768, "eos_token_id": [151643, 151672, 151673]})
+    )
     (snapshot / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|endoftext|>"}))
     (snapshot / "preprocessor_config.json").write_text(
         json.dumps(
@@ -115,12 +130,13 @@ def _write_fake_snapshot(snapshot: Path) -> None:
     tokenizer = Tokenizer(WordLevel(vocab=vocab, unk_token="<|endoftext|>"))
     tokenizer.save(str(snapshot / "tokenizer.json"))
     template = (
-        "{% for m in messages %}"
-        "{% if m['role'] == 'system' %}{{ '<|system|>' + m['content'] + '<|endofsystem|>\\n' }}"
-        "{% elif m['role'] == 'user' %}<|user|>{% if m['images'] %}<|img|><|imgpad|><|endofimg|>{% endif %}"
-        "{{ m['content'] + '<|endofuser|>' }}"
-        "{% elif m['role'] == 'assistant' %}{{ '<|assistant|>' + m['content'] + '<|endofassistant|>' }}{% endif %}"
-        "{% endfor %}<|assistant|>"
+        "{%- for m in messages %}"
+        "{%- if m.role == 'system' %}{{- '<|system|>' + m.content + '<|endofsystem|>\n' }}"
+        "{%- elif m.role == 'user' %}{% if m.content is string %}{{- '<|user|>' + m.content + '<|endofuser|>' }}"
+        "{% else %}{{- '<|user|>' }}<|img|><|imgpad|><|endofimg|>{{- '<|endofuser|>' }}{%- endif %}"
+        "{%- elif m.role == 'assistant' %}{{- '<|assistant|>' + m.content }}"
+        "{%- if not loop.last %}{{- '<|endofassistant|>' }}{%- endif %}{%- endif %}"
+        "{%- endfor %}{%- if messages[-1].role != 'assistant' %}{{- '<|assistant|>' }}{%- endif %}"
     )
     (snapshot / "chat_template.json").write_text(json.dumps({"chat_template": template}))
 
@@ -134,6 +150,8 @@ def test_dots_ocr_registration_and_lazy_recipe_import():
     assert resolved.checkpoint.repository == "dots-studio/dots.mocr"
     assert resolved.checkpoint.revision == "6f8b484f2b2ab8f8fb7817ca41b38958776ca9aa"
     assert resolved.checkpoint.architecture == "DotsOCRForCausalLM"
+    assert resolved.checkpoint.device_bytes == resolved.checkpoint.stored_bytes - VISION_TOWER_BYTES == 3_554_158_528
+    assert resolved.recipe.benchmark_world_sizes == ()
     assert resolve("dots-studio/dots.mocr").checkpoint is resolved.checkpoint
     assert resolve(f"dots-studio/dots.mocr@{resolved.checkpoint.revision}").checkpoint is resolved.checkpoint
     assert resolved.recipe.sampling_defaults.as_dict() == {
@@ -173,6 +191,43 @@ def test_dots_ocr_rank_costs_and_single_gpu_planning(tmp_path):
     gpu = planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0))
     plan = planning.fit(RECIPE, RECIPE.checkpoints[0], (gpu,), parameters=RECIPE.parameters, reserve_bytes=0)
     assert plan.fits and plan.world_size == 1
+    assert plan.image_concurrency > 0
+
+    # `--language-model-only` must reclaim VISION_BYTES + per-slot vision arena bytes (no vision double-count).
+    lmo_params = replace(
+        RECIPE.parameters,
+        vision=replace(RECIPE.parameters.vision, language_model_only=True),
+    )
+    lmo_plan = planning.fit(RECIPE, RECIPE.checkpoints[0], (gpu,), parameters=lmo_params, reserve_bytes=0)
+    assert lmo_plan.fits and lmo_plan.image_concurrency == 0 and lmo_plan.max_images == 0
+    assert plan.graph_bytes - lmo_plan.graph_bytes == VISION_BYTES + plan.image_concurrency * VISION_SLOT_BYTES
+    assert lmo_plan.graph_bytes == 2 << 30
+
+    # FP8-KV scopes halve page_bytes and reduce continuation state_row_bytes; default bf16kv-fp8vit keeps BF16 KV.
+    cfg_fp8 = DotsOCRConfig.load(tmp_path, online_mxfp8=True, kv_dtype="float8_e4m3fn")
+    fp8_params = replace(
+        RECIPE.parameters,
+        online_mxfp8=replace(RECIPE.parameters.online_mxfp8, enabled=True, scope="all"),
+    )
+    fp8_plan = planning.fit(RECIPE, RECIPE.checkpoints[0], (gpu,), parameters=fp8_params, reserve_bytes=0)
+    assert fp8_plan.costs.page_bytes == page_bytes(cfg_fp8) == 1_835_008
+    assert fp8_plan.costs.state_row_bytes == continuation_layout(cfg_fp8).row_bytes == 1_838_336
+
+    default_mxfp8_params = replace(
+        RECIPE.parameters,
+        online_mxfp8=replace(RECIPE.parameters.online_mxfp8, enabled=True, scope=None),
+    )
+    default_mxfp8_plan = planning.fit(
+        RECIPE, RECIPE.checkpoints[0], (gpu,), parameters=default_mxfp8_params, reserve_bytes=0
+    )
+    assert default_mxfp8_plan.costs.page_bytes == 3_670_016
+    assert default_mxfp8_plan.costs.state_row_bytes == 3_673_344
+
+    # Benchmark admission must reject dots-ocr because benchmark_world_sizes is empty.
+    from ignition.errors import UsageError
+
+    with pytest.raises(UsageError, match="benchmark graph preparation is not supported"):
+        replace(plan, benchmark_selection=planning.BenchmarkSelection(batches=(1,), prefill_chunk=4096))
 
     with pytest.raises(ValueError, match="TP=1"):
         RECIPE.prepare(
@@ -234,6 +289,18 @@ def test_dots_ocr_config_loading_and_validation(tmp_path):
     raw["vision_config"]["num_hidden_layers"] = 24
     (tmp_path / "config.json").write_text(json.dumps(raw))
     with pytest.raises(ValueError, match="vision config num_hidden_layers"):
+        DotsOCRConfig.load(tmp_path)
+
+    raw = _sample_config_dict()
+    raw["rms_norm_eps"] = 1e-5
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="text config rms_norm_eps"):
+        DotsOCRConfig.load(tmp_path)
+
+    raw = _sample_config_dict()
+    raw["vision_config"]["rms_norm_eps"] = 1e-6
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="vision config rms_norm_eps"):
         DotsOCRConfig.load(tmp_path)
 
 
@@ -303,7 +370,25 @@ def test_dots_ocr_frontend_assets_and_contract(tmp_path):
     tpl = assets["chat_template"]["text"]
     assert "<|img|><|imgpad|><|endofimg|>" not in tpl
     assert "<|imgpad|>" in tpl
-    assert "{%- mark -%}" in tpl
+    assert tpl.count("{%- mark -%}") == 4
+
+    # Fail closed if generation_config.json eos_token_id mismatches or is missing.
+    (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": [151643, 151673]}))
+    with pytest.raises(ValueError, match="eos_token_id"):
+        dots_frontend.prepare(tmp_path, vision=False)
+    (tmp_path / "generation_config.json").unlink()
+    with pytest.raises(ValueError, match="generation_config.json"):
+        dots_frontend.prepare(tmp_path, vision=False)
+
+    # Fail closed if any expected message-end marker is missing from chat_template.json.
+    bad_tpl = json.loads((tmp_path / "chat_template.json").read_text())["chat_template"].replace(
+        "'<|endofuser|>' }}", "'<|user_done|>' }}"
+    )
+    (tmp_path / "chat_template.json").write_text(json.dumps({"chat_template": bad_tpl}))
+    with pytest.raises(ValueError, match="message-end marker"):
+        dots_frontend.runtime_assets(tmp_path)
+
+    _write_fake_snapshot(tmp_path)
 
     # Contract validation (with and without vision graphs) using real meta tensors.
     cfg = DotsOCRConfig.load(tmp_path)
@@ -369,6 +454,7 @@ def test_megakernel_scratch_layout_and_sm_residency_policy(monkeypatch):
             assert val % 256 == 0
 
     cuda0 = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
     # Active SM count across full SKUs, smaller-SM SKUs, and Green Context partitions.
     for sms in (2, 16, 40, 48, 96, 128, 188):
         monkeypatch.setattr(mg, "get_active_sm_count", lambda _dev, s=sms: s)
@@ -377,7 +463,13 @@ def test_megakernel_scratch_layout_and_sm_residency_policy(monkeypatch):
         assert mg.optimal_num_ctas(cuda0, 1, blocks_per_sm=2) == sms * 2
         assert mg.optimal_num_ctas(cuda0, 1, blocks_per_sm=1) == sms
 
+    # Clean fallback on SM103 even when active SM count is high.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (10, 3))
+    monkeypatch.setattr(mg, "get_active_sm_count", lambda _dev: 188)
+    assert mg.supports_decode_megakernel(cuda0, 1, blocks_per_sm=2) is False
+
     # Clean fallback when active SM residency or occupancy drops below floor, on CPU, or B > MAX_BATCH.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
     for low_sms in (0, 1):
         monkeypatch.setattr(mg, "get_active_sm_count", lambda _dev, s=low_sms: s)
         assert mg.supports_decode_megakernel(cuda0, 1, blocks_per_sm=2) is False
@@ -388,8 +480,7 @@ def test_megakernel_scratch_layout_and_sm_residency_policy(monkeypatch):
     assert mg.supports_decode_megakernel(cuda0, 0) is False
     assert mg.supports_decode_megakernel(cuda0, mg.MEGAKERNEL_MAX_BATCH + 1) is False
 
-    # Reject launching below the cooperative CTA floor, and verify num_ctas=None defers resolution
-    # inside the custom op by forwarding 0 (keeping fullgraph torch.compile free of graph breaks).
+    # Reject launching below the cooperative CTA floor.
     dummy = torch.empty((1, mg.HIDDEN), dtype=torch.bfloat16)
     dummy_weights = SimpleNamespace(
         norm1_all=dummy,
@@ -421,22 +512,232 @@ def test_megakernel_scratch_layout_and_sm_residency_policy(monkeypatch):
                 num_ctas=bad_ctas,
             )
 
-    seen_op_ctas: list[int] = []
-    monkeypatch.setattr(mg, "_op_decode_megakernel", lambda *args: seen_op_ctas.append(args[-1]))
-    mg.cute_decode_megakernel_28l(
-        dummy,
-        torch.zeros((1,), dtype=torch.int64),
-        torch.zeros((1,), dtype=torch.int64),
-        torch.zeros((1, 4), dtype=torch.int32),
-        torch.zeros((1,), dtype=torch.int32),
-        torch.zeros((16, 64), dtype=torch.float32),
-        torch.zeros((16, 64), dtype=torch.float32),
-        dummy_weights,
-        torch.zeros((1024,), dtype=torch.uint8),
-        [dummy],
-        [dummy],
+
+def test_megakernel_cpu_torch_compile_fullgraph_eager(monkeypatch):
+    """Trace cute_decode_megakernel_28l through torch.compile(fullgraph=True, backend='eager') on CPU."""
+    dummy = torch.empty((1, mg.HIDDEN), dtype=torch.bfloat16)
+    dummy_weights = SimpleNamespace(
+        norm1_all=dummy,
+        norm2_all=dummy,
+        w_qkv_all=dummy,
+        s_qkv_all=dummy,
+        b_qkv_all=dummy,
+        w_o_all=dummy,
+        s_o_all=dummy,
+        w_gu_all=dummy,
+        s_gu_all=dummy,
+        w_down_all=dummy,
+        s_down_all=dummy,
     )
-    assert seen_op_ctas == [0]
+    positions = torch.zeros((1,), dtype=torch.int64)
+    slots = torch.zeros((1,), dtype=torch.int64)
+    page_table = torch.zeros((1, 4), dtype=torch.int32)
+    lengths = torch.zeros((1,), dtype=torch.int32)
+    cos_table = torch.zeros((16, 64), dtype=torch.float32)
+    sin_table = torch.zeros((16, 64), dtype=torch.float32)
+    raw_scratch = torch.zeros((1536,), dtype=torch.uint8)
+    align_off = (-raw_scratch.data_ptr()) % 256
+    scratch = raw_scratch[align_off : align_off + 1024]
+    k_caches = [torch.zeros((1, 128, 2, 128), dtype=torch.bfloat16)]
+    v_caches = [torch.zeros((1, 128, 2, 128), dtype=torch.bfloat16)]
+
+    observed: list[tuple[int | None, int]] = []
+    monkeypatch.setattr(
+        mg,
+        "get_compiled_megakernel",
+        lambda _dev, _b, _kv, _mp, _pt, num_ctas=None: (observed.append((num_ctas, 64)) or SimpleNamespace(), 64),
+    )
+    monkeypatch.setattr(mg, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(mg, "run_compiled", lambda _c, _a: None)
+    monkeypatch.setattr(mg, "_record_megakernel_cooperative_capture", lambda *_a, **_kw: None)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
+
+    def step(res_in):
+        mg.cute_decode_megakernel_28l(
+            res_in,
+            positions,
+            slots,
+            page_table,
+            lengths,
+            cos_table,
+            sin_table,
+            dummy_weights,
+            scratch,
+            k_caches,
+            v_caches,
+        )
+        return res_in
+
+    compiled = torch.compile(step, fullgraph=True, backend="eager")
+    out = compiled(dummy)
+    assert out is dummy
+    assert observed == [(None, 64)]
+
+
+def test_dots_ocr_architecture_gating_sm103_sm121_sm120(monkeypatch):
+    from hyperflare_recipes.recipes.dots_ocr import decoder as dots_decoder
+    from hyperflare_recipes.recipes.dots_ocr import vision as dots_vision
+
+    cuda0 = torch.device("cuda:0")
+    # 1. Capability helpers on SM120, SM121, SM103, and CPU.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    assert ck.supports_sm12x_fused_mxfp8(cuda0) is True
+    assert ck.supports_sm120_fp8_vit_attn(cuda0) is True
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 1))
+    assert ck.supports_sm12x_fused_mxfp8(cuda0) is True
+    assert ck.supports_sm120_fp8_vit_attn(cuda0) is False
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (10, 3))
+    assert ck.supports_sm12x_fused_mxfp8(cuda0) is False
+    assert ck.supports_sm120_fp8_vit_attn(cuda0) is False
+    assert ck.supports_sm12x_fused_mxfp8(torch.device("cpu")) is False
+    assert ck.supports_sm120_fp8_vit_attn(torch.device("cpu")) is False
+
+    # 2. _resolve_device_precision gating for default vs explicit *-fp8vit scopes.
+    default_mxfp8 = replace(
+        RECIPE.parameters,
+        online_mxfp8=replace(RECIPE.parameters.online_mxfp8, enabled=True, scope=None),
+    )
+    explicit_fp8vit = replace(
+        RECIPE.parameters,
+        online_mxfp8=replace(RECIPE.parameters.online_mxfp8, enabled=True, scope="bf16kv-fp8vit"),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    assert _resolve_device_precision(default_mxfp8, cuda0, vision=True) == (True, True, False, True, "bfloat16")
+    assert _resolve_device_precision(explicit_fp8vit, cuda0, vision=True) == (True, True, False, True, "bfloat16")
+
+    for cap in ((10, 3), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None, c=cap: c)
+        assert _resolve_device_precision(default_mxfp8, cuda0, vision=True) == (True, True, False, False, "bfloat16")
+        assert _resolve_device_precision(explicit_fp8vit, cuda0, vision=False) == (True, True, False, False, "bfloat16")
+        with pytest.raises(ValueError, match="requires SM120"):
+            _resolve_device_precision(explicit_fp8vit, cuda0, vision=True)
+
+    # 3. PreparedDecoderLayer and PreparedVision disable _fused_mxfp8 (encoded=None) on SM103.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (10, 3))
+    seen_encoded: list[object] = []
+
+    class _StubOp:
+        def __init__(self, *args, **kwargs):
+            if "encoded" in kwargs:
+                seen_encoded.append(kwargs["encoded"])
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(dots_decoder, "PreparedRMSNorm", _StubOp)
+    monkeypatch.setattr(dots_decoder, "PreparedPagedAttention", _StubOp)
+    monkeypatch.setattr(dots_decoder, "PreparedMLP", _StubOp)
+    monkeypatch.setattr(dots_decoder, "_linear", lambda *a, encoded=None, **kw: seen_encoded.append(encoded))
+
+    fake_mxfp8_w = object.__new__(MXFP8LinearWeight)
+    fake_res = SimpleNamespace(shape=(256, 1536), device=cuda0)
+    fake_attended = SimpleNamespace(flatten=lambda _d: fake_res)
+    dec_scratch = SimpleNamespace(
+        residual=fake_res,
+        normalized=fake_res,
+        qkv=fake_res,
+        query=SimpleNamespace(shape=(256, 12, 128)),
+        attended=fake_attended,
+        attn_out=fake_res,
+        mlp=SimpleNamespace(gate_up=fake_res, intermediate=fake_res, output=fake_res),
+    )
+    dec_weights = SimpleNamespace(
+        qkv_bias=fake_res,
+        input_norm=fake_res,
+        post_attention_norm=fake_res,
+        qkv=fake_mxfp8_w,
+        output=fake_mxfp8_w,
+        mlp=object(),
+    )
+    dec_pool = SimpleNamespace(
+        attention=lambda _i, _c: (object(), object()),
+        memory_capacity=torch.tensor([1, 4]),
+    )
+    dec_meta = SimpleNamespace(page_table=object(), query_start_loc=object())
+    layer = dots_decoder.PreparedDecoderLayer(
+        0,
+        dec_weights,
+        SimpleNamespace(rms_norm_eps=1e-6),
+        dec_scratch,
+        dec_meta,
+        dec_pool,
+        mode="prefill",
+        lengths=torch.zeros((1,), dtype=torch.int32),
+        schedules=object(),
+        session=object(),
+        workspace=object(),
+        name="prefill256.l0",
+    )
+    assert layer._fused_mxfp8 is False
+    assert all(enc is None for enc in seen_encoded)
+
+    seen_vis_encoded: list[object] = []
+
+    class _StubVisOp:
+        def __init__(self, *args, **kwargs):
+            if "encoded" in kwargs:
+                seen_vis_encoded.append(kwargs["encoded"])
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(dots_vision, "PreparedRMSNorm", _StubVisOp)
+    monkeypatch.setattr(dots_vision, "PreparedVarlenAttention", _StubVisOp)
+    monkeypatch.setattr(dots_vision, "PreparedMLP", _StubVisOp)
+    monkeypatch.setattr(dots_vision, "_linear", lambda *a, encoded=None, **kw: seen_vis_encoded.append(encoded))
+    monkeypatch.setattr(dots_vision, "persistent_copy", lambda t: t)
+    orig_arange = torch.arange
+    orig_zeros = torch.zeros
+    monkeypatch.setattr(
+        dots_vision.torch,
+        "arange",
+        lambda *a, device=None, **kw: orig_arange(*a, **{k: v for k, v in kw.items() if k != "device"}),
+    )
+    monkeypatch.setattr(
+        dots_vision.torch,
+        "zeros",
+        lambda *a, device=None, **kw: orig_zeros(*a, **{k: v for k, v in kw.items() if k != "device"}),
+    )
+
+    vis_scratch = SimpleNamespace(
+        patches_588=fake_res,
+        residual=fake_res,
+        normalized=fake_res,
+        qkv=fake_res,
+        query=fake_res,
+        key=fake_res,
+        value=fake_res,
+        attended=fake_attended,
+        projected=fake_res,
+        mlp=SimpleNamespace(gate_up=fake_res, intermediate=fake_res, output=fake_res),
+        merged=fake_res,
+        merger_mid=fake_res,
+        output=fake_res,
+    )
+    vis_weights = SimpleNamespace(
+        config={"rms_norm_eps": 1e-5},
+        patch_weight=object(),
+        patch_bias=object(),
+        patch_norm=object(),
+        layers=(SimpleNamespace(norm1=object(), norm2=object(), qkv=fake_mxfp8_w, proj=fake_mxfp8_w, mlp=object()),),
+        merger_fc0_weight=object(),
+        merger_fc0_bias=object(),
+        merger_fc2_weight=object(),
+        merger_fc2_bias=object(),
+    )
+    vis = dots_vision.PreparedVision(
+        vis_weights,
+        vis_scratch,
+        inputs=object(),
+        session=object(),
+        workspace=object(),
+        name="vision256",
+        use_fp8_attn=False,
+    )
+    assert vis._fused_mxfp8 is False
+    assert all(enc is None for enc in seen_vis_encoded)
 
 
 def test_megakernel_cooperative_capture_records_clamp_policy_and_min_sms(monkeypatch):
@@ -534,7 +835,7 @@ def test_prepared_decoder_falls_back_when_active_sms_below_megakernel_floor(monk
     pool = SimpleNamespace(attention=lambda i, c: (object(), object()))
     mg_scratch = torch.zeros((256,), dtype=torch.uint8)
 
-    monkeypatch.setattr(dots_decoder, "supports_decode_megakernel", lambda dev, b: False)
+    # megakernel_scratch=None (bootstrap fell back due to SM floor / SM103 / BF16) uses layer-by-layer.
     dec_fallback = dots_decoder.PreparedDecoder(
         weights,
         scratch,
@@ -547,12 +848,12 @@ def test_prepared_decoder_falls_back_when_active_sms_below_megakernel_floor(monk
         workspace=SimpleNamespace(),
         name="decode1",
         sample=False,
-        megakernel_scratch=mg_scratch,
+        megakernel_scratch=None,
     )
     assert dec_fallback._use_megakernel is False
     assert len(dec_fallback.layers) == 2
 
-    monkeypatch.setattr(dots_decoder, "supports_decode_megakernel", lambda dev, b: True)
+    # megakernel_scratch provided for B=1 decode enables the 28L cooperative megakernel.
     dec_coop = dots_decoder.PreparedDecoder(
         weights,
         scratch,
@@ -569,3 +870,27 @@ def test_prepared_decoder_falls_back_when_active_sms_below_megakernel_floor(monk
     )
     assert dec_coop._use_megakernel is True
     assert dec_coop.layers == ()
+
+    # Batch size > MEGAKERNEL_MAX_BATCH stays on layer-by-layer even if scratch is passed.
+    scratch_b2 = SimpleNamespace(
+        residual=SimpleNamespace(shape=(2, mg.HIDDEN), device=cuda0),
+        hidden=fake_residual,
+        local_logits=fake_residual,
+        logits=fake_residual,
+    )
+    dec_b2 = dots_decoder.PreparedDecoder(
+        weights,
+        scratch_b2,
+        metadata,
+        pool,
+        cos_table=torch.zeros((16, 64)),
+        sin_table=torch.zeros((16, 64)),
+        mode="decode",
+        session=SimpleNamespace(),
+        workspace=SimpleNamespace(),
+        name="decode2",
+        sample=False,
+        megakernel_scratch=mg_scratch,
+    )
+    assert dec_b2._use_megakernel is False
+    assert len(dec_b2.layers) == 2

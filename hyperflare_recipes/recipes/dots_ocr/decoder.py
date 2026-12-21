@@ -23,8 +23,12 @@ from b12x.gemm.blockscaled import MXFP8LinearWeight
 from b12x.quantization import mxfp8
 
 from .config import PAGE_TOKENS
-from .cute_decode_megakernel import cute_decode_megakernel_28l, supports_decode_megakernel
-from .cute_kernels import cute_llm_qkv_bias_rope_kv_write, cute_residual_rmsnorm_mxfp8
+from .cute_decode_megakernel import MEGAKERNEL_MAX_BATCH, cute_decode_megakernel_28l
+from .cute_kernels import (
+    cute_llm_qkv_bias_rope_kv_write,
+    cute_residual_rmsnorm_mxfp8,
+    supports_sm12x_fused_mxfp8,
+)
 
 
 def _linear(source, weight, output, *, session, name, workspace, encoded=None):
@@ -121,9 +125,14 @@ class PreparedDecoderLayer:
         self._eps = eps
         s = scratch
         tokens = s.residual.shape[0]
-        # Fuse Residual+RMSNorm+MXFP8 for W8A8 TMA GEMM shapes (prefill M>=128);
-        # decode shapes (M<=64) use A16W8 MXFP8_TC_GEMV (full BF16 activations, zero quant kernel).
-        self._fused_mxfp8 = tokens >= 128 and isinstance(weights.qkv, MXFP8LinearWeight)
+        # Fuse Residual+RMSNorm+MXFP8 for SM120/SM121 W8A8 TMA GEMM shapes (prefill M>=128);
+        # decode shapes (M<=64) use A16W8 MXFP8_TC_GEMV, and SM103 uses QuantizedProjection's
+        # native activation path.
+        self._fused_mxfp8 = (
+            tokens >= 128
+            and isinstance(weights.qkv, MXFP8LinearWeight)
+            and supports_sm12x_fused_mxfp8(s.residual.device)
+        )
         enc_template = None
         if self._fused_mxfp8:
             self._enc_v_sh, self._enc_sr_sh, self._enc_sm_sh = mxfp8.dense_rows_storage_shapes(tokens, config.hidden)
@@ -278,13 +287,12 @@ class PreparedDecoder:
         self.megakernel_scratch = megakernel_scratch
 
         config = weights.config
-        device = scratch.residual.device
         tokens = int(scratch.residual.shape[0])
         self._use_megakernel = (
             mode == "decode"
             and megakernel_scratch is not None
             and getattr(weights, "stacked_mxfp8", None) is not None
-            and supports_decode_megakernel(device, tokens)
+            and 1 <= tokens <= MEGAKERNEL_MAX_BATCH
         )
 
         self.embedding = PreparedEmbedding(

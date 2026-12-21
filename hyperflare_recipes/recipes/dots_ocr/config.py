@@ -59,6 +59,7 @@ class DotsOCRConfig:
             "attention_bias": True,
             "tie_word_embeddings": False,
             "vocab_size": 151936,
+            "rms_norm_eps": 1e-6,
             "image_token_id": IMAGE_TOKEN_ID,
         }
         for key, value in expected_text.items():
@@ -80,6 +81,7 @@ class DotsOCRConfig:
             "use_bias": False,
             "post_norm": True,
             "is_causal": False,
+            "rms_norm_eps": 1e-5,
         }
         for key, value in expected_vision.items():
             if vision.get(key) != value:

@@ -22,13 +22,15 @@ from hyperflare_recipes.components.weights import (
 )
 from ignition.preparation.persistent import persistent_cat, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 
 @dataclass(frozen=True)
 class StackedMXFP8LLMWeights:
-    """Zero-copy stacked [28, ...] persistent weights consumed by the SM120 28L decode megakernel.
+    """Stacked `[28, ...]` persistent LLM weights consumed by the SM120 28L decode megakernel.
 
-    Each `DecoderLayerWeights[i]` holds zero-copy views into these tensors without duplicating device storage.
+    `ModelWeights.load` quantizes temporary checkpoint tensors once into these persistent stacked
+    buffers, and each `DecoderLayerWeights[i]` shares zero-copy slices without duplicating storage.
     """
 
     norm1_all: torch.Tensor
@@ -210,17 +212,44 @@ class ModelWeights:
                         )
                     )
 
+                w_qkv_u8 = w_qkv_all.view(torch.uint8)
+                w_o_u8 = w_o_all.view(torch.uint8)
+                w_gu_u8 = w_gu_all.view(torch.uint8)
+                w_down_u8 = w_down_all.view(torch.uint8)
+                for tensor in (
+                    norm1_all,
+                    norm2_all,
+                    b_qkv_all,
+                    w_qkv_all,
+                    sr_qkv_all,
+                    sm_qkv_all,
+                    w_qkv_u8,
+                    w_o_all,
+                    sr_o_all,
+                    sm_o_all,
+                    w_o_u8,
+                    w_gu_all,
+                    sr_gu_all,
+                    sm_gu_all,
+                    w_gu_u8,
+                    w_down_all,
+                    sr_down_all,
+                    sm_down_all,
+                    w_down_u8,
+                ):
+                    record_numeric_tensor(tensor)
+
                 stacked_mxfp8 = StackedMXFP8LLMWeights(
                     norm1_all=norm1_all,
                     norm2_all=norm2_all,
-                    w_qkv_all=w_qkv_all.view(torch.uint8),
+                    w_qkv_all=w_qkv_u8,
                     s_qkv_all=sm_qkv_all,
                     b_qkv_all=b_qkv_all,
-                    w_o_all=w_o_all.view(torch.uint8),
+                    w_o_all=w_o_u8,
                     s_o_all=sm_o_all,
-                    w_gu_all=w_gu_all.view(torch.uint8),
+                    w_gu_all=w_gu_u8,
                     s_gu_all=sm_gu_all,
-                    w_down_all=w_down_all.view(torch.uint8),
+                    w_down_all=w_down_u8,
                     s_down_all=sm_down_all,
                 )
             else:

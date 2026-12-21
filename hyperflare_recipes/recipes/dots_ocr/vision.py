@@ -29,6 +29,7 @@ from .cute_kernels import (
     cute_vision_qkv_rope_split,
     cute_vision_qkv_rope_split_fp8,
     cute_vision_sm120_fp8_attn,
+    supports_sm12x_fused_mxfp8,
 )
 
 
@@ -189,7 +190,11 @@ class PreparedVision:
         ).functional()
 
         self._eps = eps
-        self._fused_mxfp8 = len(weights.layers) > 0 and isinstance(weights.layers[0].qkv, MXFP8LinearWeight)
+        self._fused_mxfp8 = (
+            len(weights.layers) > 0
+            and isinstance(weights.layers[0].qkv, MXFP8LinearWeight)
+            and supports_sm12x_fused_mxfp8(device)
+        )
         enc_template = None
         if self._fused_mxfp8:
             self._enc_v_sh, self._enc_sr_sh, self._enc_sm_sh = mxfp8.dense_rows_storage_shapes(self.capacity, 1536)
@@ -324,7 +329,7 @@ class PreparedVision:
                 qkv = qkv_proj(residual, encoded_bases=(q_act, sr_act, sm_act))
                 if self._use_fp8_attn:
                     cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_buf, k_buf, v_buf)
-                    attended = torch.empty((cap, 12, 128), dtype=torch.bfloat16, device=dev)
+                    attended = torch.zeros((cap, 12, 128), dtype=torch.bfloat16, device=dev)
                     cute_vision_sm120_fp8_attn(q_buf, k_buf, v_buf, self.cu, attended, cap)
                 else:
                     cute_vision_qkv_rope_split(qkv, cos, sin, q_buf, k_buf, v_buf)
@@ -342,7 +347,7 @@ class PreparedVision:
                 qkv = qkv_proj(normalized)
                 if self._use_fp8_attn:
                     cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_buf, k_buf, v_buf)
-                    attended = torch.empty((cap, 12, 128), dtype=torch.bfloat16, device=dev)
+                    attended = torch.zeros((cap, 12, 128), dtype=torch.bfloat16, device=dev)
                     cute_vision_sm120_fp8_attn(q_buf, k_buf, v_buf, self.cu, attended, cap)
                 else:
                     cute_vision_qkv_rope_split(qkv, cos, sin, q_buf, k_buf, v_buf)
@@ -388,7 +393,6 @@ class PreparedVisionGeneration:
         valid &= (s.feature_slot >= 0) & (s.feature_slot < s.arena.shape[0])
 
         patch_live = torch.arange(capacity, device=count.device) < count
-        feature_live = torch.arange(capacity // 4, device=count.device) < features
         pixels = i.vision_pixel_values[:capacity]
         positions = i.vision_position_ids[:capacity]
         valid &= (~patch_live[:, None] | torch.isfinite(pixels)).all()
@@ -402,6 +406,7 @@ class PreparedVisionGeneration:
         e.num_features.copy_(torch.where(valid, features, 0))
 
         output = e(clean_pixels)
+        feature_live = torch.arange(capacity // 4, device=count.device) < e.num_features
         finite = (~feature_live[:, None] | torch.isfinite(output)).all()
         self.errors.copy_(self.errors | (~finite).to(torch.int32) * 64)
         self.publish(output, e.num_features, self.errors)
