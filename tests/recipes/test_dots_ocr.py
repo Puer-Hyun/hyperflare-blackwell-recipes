@@ -388,35 +388,55 @@ def test_megakernel_scratch_layout_and_sm_residency_policy(monkeypatch):
     assert mg.supports_decode_megakernel(cuda0, 0) is False
     assert mg.supports_decode_megakernel(cuda0, mg.MEGAKERNEL_MAX_BATCH + 1) is False
 
-    # Reject launching below the cooperative CTA floor.
+    # Reject launching below the cooperative CTA floor, and verify num_ctas=None defers resolution
+    # inside the custom op by forwarding 0 (keeping fullgraph torch.compile free of graph breaks).
     dummy = torch.empty((1, mg.HIDDEN), dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match=f"at least {mg.MEGAKERNEL_MIN_CTAS} CTAs"):
-        mg.cute_decode_megakernel_28l(
-            dummy,
-            torch.zeros((1,), dtype=torch.int64),
-            torch.zeros((1,), dtype=torch.int64),
-            torch.zeros((1, 4), dtype=torch.int32),
-            torch.zeros((1,), dtype=torch.int32),
-            torch.zeros((16, 64), dtype=torch.float32),
-            torch.zeros((16, 64), dtype=torch.float32),
-            SimpleNamespace(
-                norm1_all=dummy,
-                norm2_all=dummy,
-                w_qkv_all=dummy,
-                s_qkv_all=dummy,
-                b_qkv_all=dummy,
-                w_o_all=dummy,
-                s_o_all=dummy,
-                w_gu_all=dummy,
-                s_gu_all=dummy,
-                w_down_all=dummy,
-                s_down_all=dummy,
-            ),
-            torch.zeros((1024,), dtype=torch.uint8),
-            [dummy],
-            [dummy],
-            num_ctas=1,
-        )
+    dummy_weights = SimpleNamespace(
+        norm1_all=dummy,
+        norm2_all=dummy,
+        w_qkv_all=dummy,
+        s_qkv_all=dummy,
+        b_qkv_all=dummy,
+        w_o_all=dummy,
+        s_o_all=dummy,
+        w_gu_all=dummy,
+        s_gu_all=dummy,
+        w_down_all=dummy,
+        s_down_all=dummy,
+    )
+    for bad_ctas in (0, 1):
+        with pytest.raises(ValueError, match=f"at least {mg.MEGAKERNEL_MIN_CTAS} CTAs"):
+            mg.cute_decode_megakernel_28l(
+                dummy,
+                torch.zeros((1,), dtype=torch.int64),
+                torch.zeros((1,), dtype=torch.int64),
+                torch.zeros((1, 4), dtype=torch.int32),
+                torch.zeros((1,), dtype=torch.int32),
+                torch.zeros((16, 64), dtype=torch.float32),
+                torch.zeros((16, 64), dtype=torch.float32),
+                dummy_weights,
+                torch.zeros((1024,), dtype=torch.uint8),
+                [dummy],
+                [dummy],
+                num_ctas=bad_ctas,
+            )
+
+    seen_op_ctas: list[int] = []
+    monkeypatch.setattr(mg, "_op_decode_megakernel", lambda *args: seen_op_ctas.append(args[-1]))
+    mg.cute_decode_megakernel_28l(
+        dummy,
+        torch.zeros((1,), dtype=torch.int64),
+        torch.zeros((1,), dtype=torch.int64),
+        torch.zeros((1, 4), dtype=torch.int32),
+        torch.zeros((1,), dtype=torch.int32),
+        torch.zeros((16, 64), dtype=torch.float32),
+        torch.zeros((16, 64), dtype=torch.float32),
+        dummy_weights,
+        torch.zeros((1024,), dtype=torch.uint8),
+        [dummy],
+        [dummy],
+    )
+    assert seen_op_ctas == [0]
 
 
 def test_megakernel_cooperative_capture_records_clamp_policy_and_min_sms(monkeypatch):

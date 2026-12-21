@@ -1446,27 +1446,6 @@ def supports_decode_megakernel(
     return True
 
 
-@torch._dynamo.disable
-def _resolve_launch_num_ctas(
-    device: torch.device,
-    batch_size: int,
-    kv_fp8: bool,
-    max_pos: int,
-    page_table_stride: int,
-) -> int:
-    key = (
-        "dots_decode_megakernel",
-        torch.cuda.get_device_capability(device),
-        int(batch_size),
-        bool(kv_fp8),
-        int(max_pos),
-        int(page_table_stride),
-    )
-    with _LOCK:
-        compiled = _CACHE.get(key)
-    return optimal_num_ctas(device, batch_size, compiled=compiled)
-
-
 def get_compiled_megakernel(
     device: torch.device,
     batch_size: int,
@@ -1562,16 +1541,21 @@ def _op_decode_megakernel(
     kv_fp8: bool,
     num_ctas: int,
 ) -> None:
-    if int(num_ctas) < MEGAKERNEL_MIN_CTAS:
+    requested_ctas = None if int(num_ctas) == 0 else int(num_ctas)
+    if requested_ctas is not None and requested_ctas < MEGAKERNEL_MIN_CTAS:
         raise ValueError(
-            f"dots_ocr decode megakernel requires at least {MEGAKERNEL_MIN_CTAS} CTAs, got {num_ctas}"
+            f"dots_ocr decode megakernel requires at least {MEGAKERNEL_MIN_CTAS} CTAs, got {requested_ctas}"
         )
     batch_size = int(residual.shape[0])
     max_pos = int(cos_table.shape[0])
     pt_stride = int(page_table.stride(0))
-    compiled, _ = get_compiled_megakernel(
-        residual.device, batch_size, kv_fp8, max_pos, pt_stride, num_ctas=num_ctas
+    compiled, resolved_ctas = get_compiled_megakernel(
+        residual.device, batch_size, kv_fp8, max_pos, pt_stride, num_ctas=requested_ctas
     )
+    if resolved_ctas < MEGAKERNEL_MIN_CTAS:
+        raise ValueError(
+            f"dots_ocr decode megakernel requires at least {MEGAKERNEL_MIN_CTAS} CTAs, got {resolved_ctas}"
+        )
     kv_ctype = Uint8 if kv_fp8 else BFloat16
     stream = current_cuda_stream()
     args = [
@@ -1597,11 +1581,11 @@ def _op_decode_megakernel(
     ]
     args.extend(_ptr(t, kv_ctype, 16) for t in k_caches)
     args.extend(_ptr(t, kv_ctype, 16) for t in v_caches)
-    args.append(Int32(num_ctas))
+    args.append(Int32(resolved_ctas))
     args.append(stream)
     with torch.cuda.device(residual.device):
         run_compiled(compiled, tuple(args))
-        _record_megakernel_cooperative_capture(compiled, int(num_ctas), stream=stream)
+        _record_megakernel_cooperative_capture(compiled, int(resolved_ctas), stream=stream)
 
 
 @_op_decode_megakernel.register_fake
@@ -1629,20 +1613,15 @@ def cute_decode_megakernel_28l(
     *,
     num_ctas: int | None = None,
 ) -> None:
-    batch_size = int(residual.shape[0])
     kv_fp8 = k_caches[0].dtype == torch.float8_e4m3fn
     if num_ctas is None:
-        num_ctas = _resolve_launch_num_ctas(
-            residual.device,
-            batch_size,
-            kv_fp8,
-            int(cos_table.shape[0]),
-            int(page_table.stride(0)),
-        )
-    if int(num_ctas) < MEGAKERNEL_MIN_CTAS:
-        raise ValueError(
-            f"dots_ocr decode megakernel requires at least {MEGAKERNEL_MIN_CTAS} CTAs, got {num_ctas}"
-        )
+        launch_ctas = 0
+    else:
+        launch_ctas = int(num_ctas)
+        if launch_ctas < MEGAKERNEL_MIN_CTAS:
+            raise ValueError(
+                f"dots_ocr decode megakernel requires at least {MEGAKERNEL_MIN_CTAS} CTAs, got {launch_ctas}"
+            )
     _op_decode_megakernel(
         residual,
         positions,
@@ -1666,5 +1645,5 @@ def cute_decode_megakernel_28l(
         list(k_caches),
         list(v_caches),
         kv_fp8,
-        int(num_ctas),
+        launch_ctas,
     )

@@ -437,6 +437,79 @@ def test_decode_megakernel_cuda_graph_preserves_cooperative_attribute_and_clamp_
         assert torch.allclose(res_g.float(), res_ref.float(), atol=0.05, rtol=0.05)
 
 
+def test_decode_megakernel_torch_compile_fullgraph_no_breaks():
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    max_pos = 512
+    num_pages = 2
+    seq_len = 45
+
+    stacked, _ = _build_synthetic_28l_weights(device, seed=888)
+    cos_table, sin_table = build_rope_tables(max_pos, mg.HEAD_DIM, 1_000_000.0, device)
+    gen = torch.Generator(device=device).manual_seed(889)
+    residual_init = (0.3 * torch.randn((1, mg.HIDDEN), generator=gen, device=device)).to(torch.bfloat16)
+    positions = torch.tensor([seq_len - 1], dtype=torch.int64, device=device)
+    page_table = torch.tensor([[0, 1, 0, 0]], dtype=torch.int32, device=device)
+    slots = torch.tensor([seq_len - 1], dtype=torch.int64, device=device)
+    lengths = torch.tensor([seq_len], dtype=torch.int32, device=device)
+    k_caches_init = [
+        (0.2 * torch.randn((num_pages, mg.PAGE_TOKENS, mg.KV_HEADS, mg.HEAD_DIM), generator=gen, device=device)).to(
+            torch.bfloat16
+        )
+        for _ in range(mg.NUM_LAYERS)
+    ]
+    v_caches_init = [
+        (0.2 * torch.randn((num_pages, mg.PAGE_TOKENS, mg.KV_HEADS, mg.HEAD_DIM), generator=gen, device=device)).to(
+            torch.bfloat16
+        )
+        for _ in range(mg.NUM_LAYERS)
+    ]
+
+    scratch_ref = torch.zeros(mg.megakernel_scratch_layout(1)["total_bytes"], dtype=torch.uint8, device=device)
+    res_ref = residual_init.clone()
+    ks_ref = [t.clone() for t in k_caches_init]
+    vs_ref = [t.clone() for t in v_caches_init]
+    mg.cute_decode_megakernel_28l(
+        res_ref, positions, slots, page_table, lengths, cos_table, sin_table, stacked, scratch_ref, ks_ref, vs_ref
+    )
+    torch.cuda.synchronize(device)
+
+    scratch_c = torch.zeros(mg.megakernel_scratch_layout(1)["total_bytes"], dtype=torch.uint8, device=device)
+    res_c = residual_init.clone()
+    ks_c = [t.clone() for t in k_caches_init]
+    vs_c = [t.clone() for t in v_caches_init]
+
+    @torch.compile(fullgraph=True)
+    def compiled_step(res_in):
+        mg.cute_decode_megakernel_28l(
+            res_in, positions, slots, page_table, lengths, cos_table, sin_table, stacked, scratch_c, ks_c, vs_c
+        )
+        return res_in
+
+    out_c = compiled_step(res_c)
+    torch.cuda.synchronize(device)
+    assert torch.allclose(out_c.float(), res_ref.float(), atol=0.05, rtol=0.05)
+
+    # Also verify CUDA Graph capture of the fullgraph-compiled step preserves cooperative metadata.
+    res_c.copy_(residual_init)
+    for li in range(mg.NUM_LAYERS):
+        ks_c[li].copy_(k_caches_init[li])
+        vs_c[li].copy_(v_caches_init[li])
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with (
+        track_capture_min_compute_sms() as sm_tracker,
+        _static_triton.track_capture_cooperative_policies() as policy_tracker,
+    ):
+        with torch.cuda.graph(graph):
+            compiled_step(res_c)
+    torch.cuda.synchronize(device)
+    assert sm_tracker["min_compute_sms"] == mg.MEGAKERNEL_MIN_COMPUTE_SMS == 2
+    assert "clamp_largest_axis" in policy_tracker.values()
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(res_c).all()
+
+
 def test_dots_ocr_auxiliary_cute_kernels_parity():
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
