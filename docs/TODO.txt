@@ -1,3 +1,8 @@
+[ ] Qualify `nemotron_parse` (`nvidia/Nemotron-3.5-Parse`) on SM103 and SM121
+    (non-FP8-TMA ViT fallback) and collapse temporary compatibility probes
+    (`_RECIPE_SUPPORTS_MATCHES_CONFIG` and `getattr(p, "NEMOTRON_PARSE_IMAGE_*", None)`)
+    once `NVIDIA/hyperflare-inference#1297` lands.
+
 [ ] Qualify `qwen35_08b` (`Qwen/Qwen3.5-0.8B`, text + vision) on SM120 and
     SM103 GPUs with full numerical parity checks (GB10 SM121 smoke export and
     live `flare run` serving passed), and add `qwen38_dense/chat_template.qwen35.patch.json`

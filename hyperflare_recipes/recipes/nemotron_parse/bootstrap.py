@@ -20,6 +20,7 @@ from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, pre
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
+from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 from hyperflare_recipes.components.prompt_logprobs import terminal_prefill_capacities
 from hyperflare_recipes.components.speculation import SpeculativeRngState
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
@@ -44,6 +45,7 @@ from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import release_unused
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
@@ -189,7 +191,7 @@ def prepare(
         manifest = inspect_indexed_checkpoint(snapshot)
 
     kv_fp8_flag = kv_dtype == "float8_e4m3fn"
-    precompile_cute_kernels(device)
+    precompile_cute_kernels(device, fp8_vision_attn=bool(fp8_vit_attn and config.vision))
 
     with core_storage.transient():
         weights = ModelWeights.load(
@@ -342,7 +344,6 @@ def prepare(
                 rng=SpeculativeRngState.allocate(device, capacity=slots),
                 offset=torch.zeros(slots, dtype=torch.int64, device=device),
                 generation=torch.zeros(slots, dtype=torch.int64, device=device),
-                sampling_scratch=None,
             )
 
     forwards, signatures = {}, {}
@@ -363,7 +364,9 @@ def prepare(
                 mg_shapes.add((b, w))
         for b, w in sorted(mg_shapes):
             n_bytes = megakernel_scratch_layout(b, w)["total_bytes"]
-            megakernel_scratches[(b, w)] = torch.zeros(n_bytes, dtype=torch.uint8, device=device)
+            # Persistent zero-initialized storage: the cooperative megakernel reads
+            # its barrier slot/counters and split-K FP32 accumulators before writing.
+            megakernel_scratches[(b, w)] = persistent_zeros((n_bytes,), torch.uint8, device)
             get_compiled_megakernel(device, b, w, llm_mxfp8, kv_fp8_flag, blocks)
 
     terminal_caps = set(
@@ -586,6 +589,7 @@ def prepare(
         collective=None,
         coordinator=None,
         compile_decoder=config.compile_decoder,
+        compile_options=pdl_compile_options(device),
         progress=progress,
         cache_root=config.kernel_cache,
         retain_graphs=config.retain_graphs,
@@ -604,6 +608,8 @@ def prepare(
         ),
     )
     session.freeze()
+    for scr in megakernel_scratches.values():
+        scr.zero_()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
     release_unused()
@@ -675,12 +681,11 @@ def prepare(
         **({} if vision_state is None else {"vision_feature_bytes": vision_state.arena.nbytes}),
     )
 
+    # megakernel_scratches holds persistent read-before-write barrier and split-K
+    # accumulator state and is intentionally excluded from disposable export_zero_ranges.
     disposable = [arena.tensor]
-    disposable.extend(megakernel_scratches.values())
     if vision_state is not None:
         disposable.append(vision_state.arena)
-    if speculation is not None and speculation.sampling_scratch is not None:
-        disposable.append(speculation.sampling_scratch)
     for forward in forwards.values():
         if hasattr(forward, "encoder"):
             disposable.extend((forward.errors, forward.encoder.scratch_tensors()))

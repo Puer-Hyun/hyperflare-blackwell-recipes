@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
-import json
+from collections.abc import Mapping
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -60,9 +61,9 @@ MAX_IMAGES = 1
 SUPPORTED_KV_DTYPES = ("bfloat16", "float8_e4m3fn")
 
 
-def matches_nemotron_parse_config(raw: dict) -> bool:
+def matches_nemotron_parse_config(raw: Mapping[str, object]) -> bool:
     """Identify Nemotron-3.5-Parse / RadioMBartPrefixForCausalLM decoder-only checkpoints."""
-    if not isinstance(raw, dict):
+    if not isinstance(raw, Mapping):
         return False
     archs = raw.get("architectures") or ()
     model_type = raw.get("model_type")

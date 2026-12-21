@@ -293,7 +293,8 @@ class ModelWeights:
         mtp: bool = True,
         progress=None,
     ) -> ModelWeights:
-        verify_checkpoint_manifest(manifest, vision=vision, mtp=mtp)
+        effective_mtp = bool(mtp and config.has_mtp)
+        verify_checkpoint_manifest(manifest, vision=vision, mtp=effective_mtp)
         shard = TensorParallelShard(0, 1)
         before = torch.cuda.memory_allocated(device)
 
@@ -337,7 +338,7 @@ class ModelWeights:
                 head = embedding
 
             draft = None
-            if mtp and config.has_mtp:
+            if effective_mtp:
                 draft = MTPHeadWeights(
                     extra_proj_w=load_bf16(loader, "decoder.extra_proj.0.weight"),
                     extra_proj_b=load_bf16(loader, "decoder.extra_proj.0.bias"),

@@ -4,8 +4,12 @@
     {%- set ns.segments = ns.segments + [{"text": message['content'], "allow_special": true}] -%}
   {%- else -%}
     {%- for part in message['content'] -%}
-      {%- if part['type'] == 'image' -%}
-        {%- set ns.segments = ns.segments + [{"text": "<pad>", "allow_special": true, "image_index": part['image_index']}] -%}
+      {%- if part['type'] in ['image', 'image_url'] -%}
+        {%- if part['image_index'] is defined -%}
+          {%- set ns.segments = ns.segments + [{"text": "<pad>", "allow_special": true, "image_index": part['image_index']}] -%}
+        {%- else -%}
+          {%- set ns.segments = ns.segments + [{"text": "<pad>", "allow_special": true}] -%}
+        {%- endif -%}
       {%- endif -%}
     {%- endfor -%}
     {%- for part in message['content'] -%}

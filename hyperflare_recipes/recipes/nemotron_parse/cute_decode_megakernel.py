@@ -87,7 +87,6 @@ EMBED_SCALE = 32.0          # sqrt(1024)
 LOG2E = 1.4426950408889634
 INV_SQRT2 = 0.7071067811865475
 
-MEGAKERNEL_MAX_TOKENS = 8
 # Serving cutoff (total tokens T = B * W) for routing decode/verify to the persistent megakernel.
 MEGAKERNEL_SERVE_MAX_TOKENS = 8
 MEGAKERNEL_MIN_COMPUTE_SMS = 1
@@ -454,7 +453,15 @@ def _compiled_cu_function_handle(compiled: object) -> int:
     return int(func) if func is not None else 0
 
 
+_BLOCKS_PER_SM_CACHE: dict[int, int] = {}
+_DEFAULT_CTAS_CACHE: dict[tuple[int, int], int] = {}
+
+
 def _compiled_blocks_per_sm(compiled: object, *, block_threads: int = 128) -> int:
+    cache_key = id(compiled)
+    cached = _BLOCKS_PER_SM_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     fn_handle = _compiled_cu_function_handle(compiled)
     if fn_handle <= 0:
         return 0
@@ -465,7 +472,9 @@ def _compiled_blocks_per_sm(compiled: object, *, block_threads: int = 128) -> in
     )
     if err != cuda.CUresult.CUDA_SUCCESS or int(blocks_per_sm) <= 0:
         return 0
-    return int(blocks_per_sm)
+    result = int(blocks_per_sm)
+    _BLOCKS_PER_SM_CACHE[cache_key] = result
+    return result
 
 
 def _record_megakernel_cooperative_capture(
@@ -1622,7 +1631,15 @@ def _op_decode_megakernel_10l(
         raise ValueError(f"num_ctas must be nonnegative (0 = auto), got {num_ctas}")
     pt_stride = int(page_table.stride(0))
     compiled = get_compiled_megakernel(out_hidden.device, batch_size, width, is_mxfp8, kv_fp8, pt_stride)
-    launch_ctas = optimal_num_ctas(out_hidden.device, compiled) if num_ctas == 0 else int(num_ctas)
+    if num_ctas == 0:
+        dev_idx = out_hidden.device.index if out_hidden.device.index is not None else torch.cuda.current_device()
+        ctas_key = (dev_idx, id(compiled))
+        launch_ctas = _DEFAULT_CTAS_CACHE.get(ctas_key)
+        if launch_ctas is None:
+            launch_ctas = optimal_num_ctas(out_hidden.device, compiled)
+            _DEFAULT_CTAS_CACHE[ctas_key] = launch_ctas
+    else:
+        launch_ctas = int(num_ctas)
     _record_megakernel_cooperative_capture(
         compiled,
         launch_ctas,

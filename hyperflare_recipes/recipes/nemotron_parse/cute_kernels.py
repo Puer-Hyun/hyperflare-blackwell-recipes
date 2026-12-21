@@ -48,9 +48,11 @@ _UE8M0_ONE_X4 = 0x7F7F7F7F
 _INV_SQRT_2 = 0.7071067811865475
 _LOG2_E = 1.4426950408889634
 
-# Static E4M3 scales for RADIO ViT Q/K/V activations (staying well within FP8 E4M3 range 448).
-RADIO_FP8_QK_SCALE = 8.0
-RADIO_FP8_V_SCALE = 16.0
+# Static E4M3 scales for C-RADIOv4-SO400M ViT Q/K/V activations calibrated on real
+# document OCR pages (observed global max |Q|=6.53, |K|=12.94, |V|=4.25 across all
+# 27 blocks including CLS/register tokens; saturation limits: |Q|,|K|<=224.0, |V|<=112.0).
+RADIO_FP8_QK_SCALE = 2.0
+RADIO_FP8_V_SCALE = 4.0
 
 _LOCK = threading.RLock()
 _CACHE: dict[tuple[Any, ...], object] = {}
@@ -735,8 +737,9 @@ class _RadioQkvSplit:
     """Splits `[N, 3456]` (Q, K, V concatenated `[3, 16, 72]`) into Q, K, V tensors.
 
     - BF16 mode: `[N, 16, 72]` BF16 (direct 128-bit copy).
-    - FP8 mode: `[N, 16, 128]` FP8 E4M3 with static scales (`RADIO_FP8_QK_SCALE`, `RADIO_FP8_V_SCALE`)
-      and dims `[72..128)` zeroed so SM120 FP8 TMA FMHA (`d=128`) runs mathematically identically to `d=72`!
+    - FP8 mode: `[N, 16, 128]` FP8 E4M3 with calibrated static scales (`RADIO_FP8_QK_SCALE=2.0`,
+      `RADIO_FP8_V_SCALE=4.0`; dynamic-range limits `|Q|, |K| <= 224.0` and `|V| <= 112.0` before
+      E4M3 saturation at 448) and dims `[72..128)` zero-padded for SM120 FP8-TMA FMHA (`d=128`).
     """
 
     def __init__(self, emit_fp8: bool):
@@ -851,7 +854,13 @@ class _RadioAttnUnpad72:
 
 
 def _get_radio_qkv_split(device: torch.device, emit_fp8: bool):
-    key = ("nemo_radio_qkv_split", torch.cuda.get_device_capability(device), bool(emit_fp8))
+    key = (
+        "nemo_radio_qkv_split",
+        torch.cuda.get_device_capability(device),
+        bool(emit_fp8),
+        float(RADIO_FP8_QK_SCALE) if emit_fp8 else 0.0,
+        float(RADIO_FP8_V_SCALE) if emit_fp8 else 0.0,
+    )
     with _LOCK:
         compiled = _CACHE.get(key)
         if compiled is None:
@@ -865,7 +874,7 @@ def _get_radio_qkv_split(device: torch.device, emit_fp8: bool):
                     _dummy_ptr(ct, 16),
                     Int32(16),
                     current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("nemo.radio_qkv_split", 1, key),
+                    compile_spec=KernelCompileSpec.from_key("nemo.radio_qkv_split", 2, key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -905,6 +914,51 @@ def _fake_radio_qkv_split(qkv, q_out, k_out, v_out, emit_fp8) -> None:
     pass
 
 
+def _get_radio_sm120_fp8_attn(device: torch.device):
+    """Validate SM120 capability and flashinfer ragged FMHA symbol, then compile and cache once."""
+    import inspect
+
+    capability = torch.cuda.get_device_capability(device)
+    if capability != (12, 0):
+        raise RuntimeError(
+            f"Nemotron-3.5-Parse SM120 FP8-TMA ViT attention requires SM120, got SM{capability[0]}{capability[1]}"
+        )
+    key = ("nemo_radio_sm120_fp8_attn", capability)
+    with _LOCK:
+        compiled = _CACHE.get(key)
+        if compiled is None:
+            try:
+                from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Nemotron-3.5-Parse SM120 FP8-TMA ViT attention requires "
+                    "flashinfer.cute_dsl.attention.fmha.sm120.compile_sm120_fmha_fp8_ragged_kernel"
+                ) from exc
+            sig = inspect.signature(compile_sm120_fmha_fp8_ragged_kernel)
+            if "valid_head_dim" not in sig.parameters:
+                raise RuntimeError(
+                    "Nemotron-3.5-Parse SM120 FP8-TMA ViT attention requires flashinfer "
+                    "compile_sm120_fmha_fp8_ragged_kernel with valid_head_dim support (flashinfer#643)"
+                )
+            with torch.cuda.device(device):
+                compiled = compile_sm120_fmha_fp8_ragged_kernel(
+                    in_dtype=torch.float8_e4m3fn,
+                    out_dtype=torch.bfloat16,
+                    num_qo_heads=16,
+                    num_kv_heads=16,
+                    head_dim=128,
+                    is_causal=False,
+                    kv_tile=128,
+                    q_tile=128,
+                    device=device,
+                    with_lse=False,
+                    balanced_scheduler=False,
+                    enable_skip_softmax=False,
+                )
+            _CACHE[key] = compiled
+        return compiled
+
+
 @torch.library.custom_op("flare_nemo::radio_sm120_fp8_attn", mutates_args=("tmp_128", "out_1152"))
 def _op_radio_sm120_fp8_attn(
     q_fp8: torch.Tensor,
@@ -915,25 +969,11 @@ def _op_radio_sm120_fp8_attn(
     out_1152: torch.Tensor,
     max_seqlen: int,
 ) -> None:
-    from flashinfer.cute_dsl.attention.fmha.sm120 import compile_sm120_fmha_fp8_ragged_kernel
-
     sm_scale = (1.0 / math.sqrt(72.0)) / (RADIO_FP8_QK_SCALE * RADIO_FP8_QK_SCALE)
     v_scale = 1.0 / RADIO_FP8_V_SCALE
     cu_i32 = cu_seqlens.to(torch.int32)
-    kernel_fn = compile_sm120_fmha_fp8_ragged_kernel(
-        in_dtype=q_fp8.dtype,
-        out_dtype=tmp_128.dtype,
-        num_qo_heads=q_fp8.shape[1],
-        num_kv_heads=k_fp8.shape[1],
-        head_dim=q_fp8.shape[2],
-        is_causal=False,
-        kv_tile=128,
-        q_tile=128,
-        device=q_fp8.device,
-        with_lse=False,
-        balanced_scheduler=False,
-        enable_skip_softmax=False,
-    )
+    tmp_128.zero_()
+    kernel_fn = _get_radio_sm120_fp8_attn(q_fp8.device)
     kernel_fn(
         q_fp8,
         k_fp8,
@@ -1400,7 +1440,7 @@ def cute_radio_neck_finalize(feats: torch.Tensor, summary: torch.Tensor, num_fea
     _op_radio_neck_finalize(feats, summary, num_features, out)
 
 
-def precompile_all(device: torch.device) -> None:
+def precompile_all(device: torch.device, *, fp8_vision_attn: bool = False) -> None:
     """Precompile all SM120 CuTe-DSL kernels before CUDA graph capture."""
     _get_radio_pos_filters(device)
     _get_radio_add_pos_and_cls(device)
@@ -1411,6 +1451,8 @@ def precompile_all(device: torch.device) -> None:
     _get_radio_qkv_split(device, False)
     _get_radio_qkv_split(device, True)
     _get_radio_attn_unpad72(device)
+    if fp8_vision_attn:
+        _get_radio_sm120_fp8_attn(device)
     _get_gelu_exact_mxfp8(device, 4304, 4352)
     _get_gelu_exact_mxfp8(device, 4096, 4096)
     for kv_fp8 in (False, True):

@@ -59,9 +59,6 @@ class ContinuationPool(PagedStateStorage):
             **kwargs,
         )
 
-    def partial_pages(self):
-        return tuple(self.pages.items())
-
     def attention(self, layer: int, config) -> tuple[torch.Tensor, torch.Tensor]:
         shape = (-1, PAGE_TOKENS, KV_HEADS, HEAD_DIM)
         dtype = config.kv_torch_dtype

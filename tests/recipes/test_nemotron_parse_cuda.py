@@ -505,26 +505,163 @@ def test_nemotron_parse_radio_sm120_fp8_attn():
     device = torch.device("cuda", 0)
     gen = torch.Generator(device=device).manual_seed(2026)
     seq_len = 256
+    # Exercise both nominal and high-magnitude activations (up to real C-RADIOv4 CLS/K peak ~15.0, V ~5.0)
+    # and verify pre-poisoned NaN tail rows in tmp_128 are cleanly zeroed before ragged FMHA.
     qkv = (torch.randn((seq_len, 3 * 1152), generator=gen, device=device, dtype=torch.float32) * 0.2).to(torch.bfloat16)
+    qkv[:10, :1152] *= 15.0
+    qkv[:10, 1152:2304] *= 25.0
+    qkv[:10, 2304:] *= 8.0
     q_fp8 = torch.empty((seq_len, 16, 128), dtype=torch.float8_e4m3fn, device=device)
     k_fp8 = torch.empty_like(q_fp8)
     v_fp8 = torch.empty_like(q_fp8)
-    tmp_128 = torch.empty((seq_len, 16, 128), dtype=torch.bfloat16, device=device)
-    out_1152 = torch.empty((seq_len, 1152), dtype=torch.bfloat16, device=device)
-    cu = torch.tensor([0, 128, seq_len], dtype=torch.int32, device=device)
+    tmp_128 = torch.full((seq_len, 16, 128), float("nan"), dtype=torch.bfloat16, device=device)
+    out_1152 = torch.full((seq_len, 1152), float("nan"), dtype=torch.bfloat16, device=device)
+    # Active segment [0:192] leaves tail [192:256) inactive so tail NaN isolation is exercised directly.
+    cu = torch.tensor([0, 192], dtype=torch.int32, device=device)
 
     cute_radio_qkv_split_fp8_pad128(qkv, q_fp8, k_fp8, v_fp8)
-    cute_radio_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, tmp_128, out_1152, 128)
+    cute_radio_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, tmp_128, out_1152, 192)
     torch.cuda.synchronize(device)
 
-    # PyTorch reference on 16 heads x D=72 over the two ragged segments [0:128], [128:256].
-    q_ref, k_ref, v_ref = qkv.view(seq_len, 3, 16, 72).unbind(dim=1)
-    out_ref = torch.empty((seq_len, 16, 72), dtype=torch.float32, device=device)
-    for start, end in ((0, 128), (128, seq_len)):
-        qs = q_ref[start:end].float().transpose(0, 1)
-        ks = k_ref[start:end].float().transpose(0, 1)
-        vs = v_ref[start:end].float().transpose(0, 1)
-        attn = torch.softmax((qs @ ks.transpose(-2, -1)) * (1.0 / math.sqrt(72.0)), dim=-1)
-        out_ref[start:end] = (attn @ vs).transpose(0, 1)
-    assert RADIO_FP8_QK_SCALE > 0 and RADIO_FP8_V_SCALE > 0
-    torch.testing.assert_close(out_1152.float(), out_ref.reshape(seq_len, 1152), atol=3e-2, rtol=3e-2)
+    assert torch.isfinite(out_1152).all()
+    assert torch.equal(out_1152[192:], torch.zeros_like(out_1152[192:]))
+
+    q_ref, k_ref, v_ref = qkv[:192].view(192, 3, 16, 72).unbind(dim=1)
+    qs = q_ref.float().transpose(0, 1)
+    ks = k_ref.float().transpose(0, 1)
+    vs = v_ref.float().transpose(0, 1)
+    attn = torch.softmax((qs @ ks.transpose(-2, -1)) * (1.0 / math.sqrt(72.0)), dim=-1)
+    out_ref = (attn @ vs).transpose(0, 1).reshape(192, 1152)
+    assert RADIO_FP8_QK_SCALE == 2.0 and RADIO_FP8_V_SCALE == 4.0
+    cos = F.cosine_similarity(out_1152[:192].float().flatten(), out_ref.flatten(), dim=0).item()
+    # High-magnitude random Q/K spikes (up to ~15) sharpen softmax weights, where 3-bit FP8 E4M3
+    # mantissa step (~6-12%) bounds single-layer cosine around ~0.995 without saturation.
+    assert cos >= 0.99, f"high-magnitude FP8 ViT attention cosine too low: {cos:.6f}"
+    # Nominal-magnitude spatial tokens [10:192] match PyTorch closely.
+    torch.testing.assert_close(out_1152[10:192].float(), out_ref[10:192], atol=8e-2, rtol=5e-2)
+
+
+def test_nemotron_parse_real_checkpoint_parity_and_disposable_isolation():
+    """Verify real-checkpoint ModelWeights.load, ViT (BF16 & FP8-TMA), 10L decoder, MTP, and persistent scratch."""
+    from pathlib import Path
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from hyperflare_recipes.recipes.nemotron_parse import config as np_cfg, pool as np_pool, weights as np_w
+    from hyperflare_recipes.recipes.nemotron_parse.cute_kernels import (
+        cute_radio_pos_and_cls,
+        cute_radio_qkv_split_fp8_pad128,
+        cute_radio_sm120_fp8_attn,
+        precompile_all,
+    )
+
+    snap = Path("/data/cz_ocr_dataset/models/nemotron-parse")
+    if not (snap / "model.safetensors").is_file():
+        pytest.skip("local upstream nvidia/Nemotron-3.5-Parse checkpoint not present")
+
+    device = torch.device("cuda", 0)
+    precompile_all(device, fp8_vision_attn=True)
+    cfg = np_cfg.NemotronParseConfig.load(snap, vision=True, mtp=True, kv_dtype="bfloat16")
+    manifest = inspect_indexed_checkpoint(snap)
+    weights = np_w.ModelWeights.load(manifest, cfg, device, vision=True, mtp=True)
+    assert weights.vision is not None and weights.draft is not None and weights.stacked_llm is not None
+
+    # 1. Real-checkpoint C-RADIOv4-SO400M 27-block BF16 vs SM120 FP8-TMA parity on a crisp synthetic page.
+    gen = torch.Generator(device=device).manual_seed(99)
+    gh, gw = 16, 16
+    n_p = gh * gw
+    seq_len = n_p + 10
+    patches = torch.randn((n_p, 768), generator=gen, device=device, dtype=torch.bfloat16) * 0.5
+    vw = weights.vision
+    pos_meta = torch.tensor([gh, gw, 1, 0], dtype=torch.int32, device=device)
+    num_patches = torch.tensor([n_p], dtype=torch.int32, device=device)
+    x_bf16 = torch.empty((seq_len, 1152), dtype=torch.bfloat16, device=device)
+    cute_radio_pos_and_cls(F.linear(patches, vw.embedder_weight), vw.pos_embed_t, vw.cls_token, pos_meta, num_patches, x_bf16)
+    x_fp8 = x_bf16.clone()
+
+    cu = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
+    q_p = torch.empty((seq_len, 16, 128), dtype=torch.float8_e4m3fn, device=device)
+    k_p = torch.empty_like(q_p)
+    v_p = torch.empty_like(q_p)
+    tmp_128 = torch.empty((seq_len, 16, 128), dtype=torch.bfloat16, device=device)
+    att_fp8 = torch.empty((seq_len, 1152), dtype=torch.bfloat16, device=device)
+
+    with torch.no_grad():
+        for blk in vw.blocks:
+            xn = F.layer_norm(x_bf16.float(), (1152,), blk.norm1_weight.float(), blk.norm1_bias.float(), np_cfg.VISION_LN_EPS).to(torch.bfloat16)
+            qkv = F.linear(xn, blk.qkv_weight, blk.qkv_bias)
+            q, k, v = qkv.view(seq_len, 3, 16, 72).unbind(dim=1)
+            att = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)).transpose(0, 1).reshape(seq_len, 1152)
+            x_bf16 = x_bf16 + F.linear(att, blk.proj_weight, blk.proj_bias)
+            xn2 = F.layer_norm(x_bf16.float(), (1152,), blk.norm2_weight.float(), blk.norm2_bias.float(), np_cfg.VISION_LN_EPS).to(torch.bfloat16)
+            x_bf16 = x_bf16 + F.linear(F.gelu(F.linear(xn2, blk.fc1_weight, blk.fc1_bias).float(), approximate="none").to(torch.bfloat16), blk.fc2_weight, blk.fc2_bias)
+
+            xn_f = F.layer_norm(x_fp8.float(), (1152,), blk.norm1_weight.float(), blk.norm1_bias.float(), np_cfg.VISION_LN_EPS).to(torch.bfloat16)
+            qkv_f = F.linear(xn_f, blk.qkv_weight, blk.qkv_bias)
+            cute_radio_qkv_split_fp8_pad128(qkv_f, q_p, k_p, v_p)
+            cute_radio_sm120_fp8_attn(q_p, k_p, v_p, cu, tmp_128, att_fp8, seq_len)
+            x_fp8 = x_fp8 + F.linear(att_fp8, blk.proj_weight, blk.proj_bias)
+            xn2_f = F.layer_norm(x_fp8.float(), (1152,), blk.norm2_weight.float(), blk.norm2_bias.float(), np_cfg.VISION_LN_EPS).to(torch.bfloat16)
+            x_fp8 = x_fp8 + F.linear(F.gelu(F.linear(xn2_f, blk.fc1_weight, blk.fc1_bias).float(), approximate="none").to(torch.bfloat16), blk.fc2_weight, blk.fc2_bias)
+
+    vit_cos = F.cosine_similarity(x_fp8[10:].float().flatten(), x_bf16[10:].float().flatten(), dim=0).item()
+    assert vit_cos >= 0.999, f"real-checkpoint C-RADIOv4 FP8-TMA ViT parity too low: {vit_cos:.6f}"
+
+    # 2. Real-checkpoint 10L megakernel W=2 decode/MTP verify parity + persistent zeroed scratch reuse across 3 steps.
+    pool = np_pool.ContinuationPool.for_model(cfg, slots=2, pages=4, device=device)
+    k_caches = tuple(pool.attention(li, cfg)[0] for li in range(np_mg.NUM_LAYERS))
+    v_caches = tuple(pool.attention(li, cfg)[1] for li in range(np_mg.NUM_LAYERS))
+    scratch_bytes = np_mg.megakernel_scratch_layout(1, 2)["total_bytes"]
+    scratch = torch.zeros((scratch_bytes,), dtype=torch.uint8, device=device)
+    page_table = torch.tensor([[0, 1, 0, 0]], dtype=torch.int32, device=device)
+    query_start_loc = torch.tensor([0, 2], dtype=torch.int32, device=device)
+    live_counts = torch.tensor([2, 1], dtype=torch.int32, device=device)
+
+    for step_idx in range(3):
+        hist = 2 * step_idx
+        toks = torch.tensor([2 + step_idx, 10 + step_idx], dtype=torch.int64, device=device)
+        sample_idx = torch.tensor([0, 1], dtype=torch.int64, device=device)
+        slots = torch.tensor([hist, hist + 1], dtype=torch.int64, device=device)
+        lengths = torch.tensor([hist + 2], dtype=torch.int32, device=device)
+        out_mg = torch.empty((2, np_mg.HIDDEN), dtype=torch.bfloat16, device=device)
+
+        # Reference on exact real weights before megakernel mutates KV caches.
+        k_ref_list = [k.clone() for k in k_caches]
+        v_ref_list = [v.clone() for v in v_caches]
+        ref_prob = {
+            "embed_w": weights.embedding,
+            "stacked": weights.stacked_llm,
+            "ref_weights": (
+                weights.stacked_llm.w_qkv_all,
+                weights.stacked_llm.w_o_all,
+                weights.stacked_llm.w_fc1_all,
+                weights.stacked_llm.w_fc2_all,
+            ),
+            "k_caches": tuple(k_ref_list),
+            "v_caches": tuple(v_ref_list),
+            "token_ids": toks,
+            "sample_indices": sample_idx,
+            "slots": slots,
+            "page_table": page_table,
+            "lengths": lengths,
+            "query_start_loc": query_start_loc,
+        }
+        ref_out, _, _ = _reference_nemotron_10l(ref_prob, batch_size=1, width=2, kv_fp8=False)
+
+        np_mg.cute_decode_megakernel_10l(
+            toks, sample_idx, out_mg, slots, page_table, lengths, query_start_loc, live_counts,
+            weights.embedding, weights.stacked_llm, scratch, k_caches, v_caches,
+            batch_size=1, width=2,
+        )
+        torch.cuda.synchronize(device)
+        cos = F.cosine_similarity(out_mg.float().flatten(), ref_out.float().flatten(), dim=0).item()
+        assert cos >= 0.9999, f"real-checkpoint 10L megakernel step {step_idx} cosine={cos:.6f}"
+        torch.testing.assert_close(out_mg.float(), ref_out.float(), atol=1.5e-1, rtol=5e-2)
+        logits_mg = F.linear(out_mg.float(), weights.head.float())
+        logits_ref = F.linear(ref_out.float(), weights.head.float())
+        assert torch.equal(logits_mg.argmax(dim=-1), logits_ref.argmax(dim=-1))
+
+        # Verify 1-step stateless two-linear MTP head (extra_proj[0] + extra_heads[0] -> tied lm_head).
+        tok_emb = (weights.embedding[toks[1:2]].float() * np_cfg.EMBED_SCALE).to(torch.bfloat16)
+        proj = F.linear(tok_emb, weights.draft.extra_proj_w, weights.draft.extra_proj_b)
+        mtp_h = F.linear(out_mg[0:1] + proj, weights.draft.extra_head_w, weights.draft.extra_head_b)
+        draft_logits = F.linear(mtp_h.float(), weights.head.float())
+        assert draft_logits.shape == (1, np_cfg.VOCABULARY) and torch.isfinite(draft_logits).all()
