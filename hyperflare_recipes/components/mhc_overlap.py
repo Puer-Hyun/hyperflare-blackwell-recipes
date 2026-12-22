@@ -177,6 +177,7 @@ _ROCE_REQUIRED_INTRINSICS = (
     "atomic_add_relaxed_gpu_u32",
     "fence_sc_gpu",
     "fence_sc_sys",
+    "ld_global_u32",
     "ld_global_v4_u32",
     "ld_relaxed_gpu_u64",
     "ld_relaxed_sys_v4_u32",
@@ -273,7 +274,6 @@ def _roce_mhc_launcher_args(
         norm_dtype,
         int(runtime._layout.slots),
         int(runtime._layout.flag_stride),
-        int(runtime.rail_count),
         device_index,
     )
     kwargs = {
@@ -318,6 +318,7 @@ def _is_roce_fused_mhc_runtime(runtime) -> bool:
     host_sleep = getattr(_roce_oneshot_cute, "HOST_POLL_SLEEP_NS", None)
     gpu_sleep = getattr(_roce_oneshot_cute, "GPU_WAKE_SLEEP_NS", None)
     pack_bytes = getattr(_roce_oneshot_cute, "PACK_BYTES", None)
+    max_rails = getattr(_roce_oneshot_cute, "MAX_RAILS", None)
     if (
         type(host_sleep) is not int
         or host_sleep < 0
@@ -325,6 +326,9 @@ def _is_roce_fused_mhc_runtime(runtime) -> bool:
         or gpu_sleep < 0
         or type(pack_bytes) is not int
         or pack_bytes != 16
+        or type(max_rails) is not int
+        or max_rails <= 0
+        or not callable(getattr(_roce_oneshot_cute, "wait_slot_flags", None))
     ):
         return False
     for name in _ROCE_REQUIRED_INTRINSICS:
@@ -405,7 +409,7 @@ def _roce_geometry_supported(
 
     try:
         _roce_mhc_post_y_norm_cute._mhc_launch_geometry(
-            hidden_i, int(runtime.world_size), int(runtime.rail_count)
+            hidden_i, int(runtime.world_size)
         )
     except ValueError:
         return False

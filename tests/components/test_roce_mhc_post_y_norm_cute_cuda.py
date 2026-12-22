@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from ignition.components.roce._cute_intrinsics import CTRL16_ACTIVE_RAILS, ROCE_MAX_RAILS
 from ignition.components.roce._proxy import Layout
 from ignition.components.roce.roce_oneshot import DEFAULT_BLOCKS, RoceOneshotAllReduce
 
@@ -88,6 +89,7 @@ class _SimulatedRoceRegion:
         ctrl_off = self.layout.ctrl_off
         self.ctrl_u64 = self.region[ctrl_off : ctrl_off + 16].view(torch.uint64).numpy()
         self.ctrl_u32 = self.region[ctrl_off : ctrl_off + 64].view(torch.uint32).numpy()
+        self.ctrl_u32[CTRL16_ACTIVE_RAILS // 4] = self.hca_count
 
     def counter_addresses(self, grid_blocks: int) -> tuple[int, int]:
         cls = int(grid_blocks).bit_length() - 1
@@ -110,7 +112,7 @@ class _SimulatedRoceRegion:
     def write_peer_flag(self, peer: int, slot: int, hca: int, seq: int) -> None:
         off = (
             self.layout.flag_off
-            + ((peer * self.layout.slots + slot) * self.hca_count + hca)
+            + ((peer * self.layout.slots + slot) * ROCE_MAX_RAILS + hca)
             * self.layout.flag_stride
         )
         self.region[off : off + 8].view(torch.uint64).numpy()[0] = seq
@@ -281,7 +283,6 @@ def test_fused_mhc_post_y_norm_parity_against_unfused_b12x(
         norm_dtype,
         region.layout.slots,
         region.layout.flag_stride,
-        hca_count,
         0,
         has_addend=has_addend,
         emit_mxfp8=emit_mxfp8,
@@ -530,7 +531,6 @@ def test_fused_mhc_unaligned_norm_weight_and_aliasing_safety(norm_dtype: torch.d
         norm_dtype,
         region.layout.slots,
         region.layout.flag_stride,
-        hca_count,
         0,
         has_addend=True,
         emit_mxfp8=True,
@@ -728,7 +728,6 @@ def test_fused_mhc_cross_rank_bit_identical():
             torch.bfloat16,
             region.layout.slots,
             region.layout.flag_stride,
-            hca_count,
             0,
             has_addend=True,
             emit_mxfp8=True,
@@ -823,7 +822,6 @@ def test_fused_mhc_timeout_and_poison_propagation(
         torch.bfloat16,
         region.layout.slots,
         region.layout.flag_stride,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=True,
@@ -1180,7 +1178,6 @@ def test_fused_mhc_partial_pass_tail_and_zero_row_mxfp8():
         torch.bfloat16,
         region.layout.slots,
         region.layout.flag_stride,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=True,
@@ -1332,7 +1329,6 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         torch.bfloat16,
         2,
         128,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=False,
@@ -1349,7 +1345,6 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         "bfloat16",
         2,
         128,
-        hca_count,
         CompileJob.DEVICE_ORDINAL,
         has_addend=False,
         emit_mxfp8=False,
@@ -1368,7 +1363,6 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         torch.bfloat16,
         2,
         128,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=False,
@@ -1401,7 +1395,6 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         torch.bfloat16,
         2,
         128,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=False,
@@ -1460,7 +1453,6 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         torch.bfloat16,
         2,
         128,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=False,
@@ -1481,7 +1473,6 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         torch.bfloat16,
         2,
         128,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=False,
@@ -2272,10 +2263,10 @@ def test_roce_fused_mhc_wait_sinkhorn_flag_launcher_validation_and_sm_guard(monk
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
     launcher_wait = get_launcher(
-        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 2, 0, wait_sinkhorn_flag=True
+        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 0, wait_sinkhorn_flag=True
     )
     launcher_nowait = get_launcher(
-        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 2, 0, wait_sinkhorn_flag=False
+        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 0, wait_sinkhorn_flag=False
     )
 
     dummy_args = (
@@ -2485,7 +2476,7 @@ def test_roce_fused_mhc_l2_prefetch_timeout_no_deadlock_cuda(tokens: int):
         world_size=4, hca_count=2, slot_bytes=slot_bytes, max_blocks=DEFAULT_BLOCKS, device=device
     )
     launcher = get_launcher(
-        4, 0, hidden, 1e-6, torch.bfloat16, region.layout.slots, region.layout.flag_stride, 2, 0,
+        4, 0, hidden, 1e-6, torch.bfloat16, region.layout.slots, region.layout.flag_stride, 0,
         has_addend=False, emit_mxfp8=False, release_dependents=False, has_l2_prefetch=True,
     )
     x = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
