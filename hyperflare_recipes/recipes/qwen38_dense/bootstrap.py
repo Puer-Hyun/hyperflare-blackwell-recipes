@@ -55,7 +55,7 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
-from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC
+from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC, QWEN_VIDEO_SPEC
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from ignition.declaration import SamplingDefaults
 from ignition.preparation.frontend import annotated_template_asset, prepare_frontend
@@ -747,7 +747,12 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     from tokenizers import Tokenizer
     tokenizer_eos = Tokenizer.from_file(str(snapshot / "tokenizer.json")).token_to_id(eos_text)
     eos_ids = list(dict.fromkeys([*(eos if isinstance(eos, list) else [eos]), tokenizer_eos]))
-    frontend = prepare_frontend(snapshot, eos_token_ids=eos_ids, image_spec=QWEN38_DENSE_IMAGE_SPEC if patches else None)
+    frontend = prepare_frontend(
+        snapshot,
+        eos_token_ids=eos_ids,
+        image_spec=QWEN38_DENSE_IMAGE_SPEC if patches else None,
+        video_spec=QWEN_VIDEO_SPEC if patches else None,
+    )
     server_config = dict(identity=identity, model_id=snapshot.name, max_sequence_tokens=config.context,
         prefill_chunk_size=config.prefill_chunk_size, pages=pages, state_rows=state_rows, snapshots=snapshots,
         page_tokens=PAGE_TOKENS, frontend=frontend,

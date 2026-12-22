@@ -526,14 +526,27 @@ def test_dense_vision_generation_validates_sanitizes_and_reports_errors():
 
 
 def test_dense_frontend_declares_the_qwen_image_profile():
-    from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC
-    from ignition.preparation.frontend import prepare_frontend
+    from hyperflare_recipes.components.image_specs import QWEN38_DENSE_IMAGE_SPEC, QWEN_VIDEO_SPEC
+    from ignition.preparation.frontend import VideoFraming, prepare_frontend
 
-    frontend = prepare_frontend(_snapshot(), eos_token_ids=[248046, 248044], image_spec=QWEN38_DENSE_IMAGE_SPEC)
+    frontend = prepare_frontend(
+        _snapshot(),
+        eos_token_ids=[248046, 248044],
+        image_spec=QWEN38_DENSE_IMAGE_SPEC,
+        video_spec=QWEN_VIDEO_SPEC,
+    )
     assert frontend["image"]["qwen"] == dict(min_pixels=65536, max_pixels=16777216,
-        position_side=48, image_token_id=248056, video_token_id=248057,
-        temporal_patch_size=2, video_fps=2.0, video_min_frames=4, video_max_frames=768,
-        video_min_pixels=65536, video_max_pixels=786432)
+        position_side=48, image_token_id=248056, video_token_id=248057)
+    assert frontend["video"] == dict(
+        temporal_patch_size=2,
+        chunk_frames=2,
+        fps=2.0,
+        min_frames=4,
+        max_frames=768,
+        min_pixels=65536,
+        max_pixels=786432,
+        framing=int(VideoFraming.TIMESTAMPED_BRACKETED_VIDEO_FRAMING),
+    )
 
 
 def _dense_weights(path, device):
