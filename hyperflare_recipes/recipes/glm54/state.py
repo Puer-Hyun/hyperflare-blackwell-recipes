@@ -40,17 +40,13 @@ def resolve_page_geometry(
     page_tokens: int,
     *,
     loop_swa_window: int = LOOP_SWA_WINDOW,
-    context_ranks: int = 1,
 ) -> tuple[int, int, int]:
     """Validate logical page size and return ``(blocks_per_page, swa_pages_per_slot, swa_blocks_per_slot)``."""
-    if type(context_ranks) is not int or context_ranks < 1:
-        raise ValueError(f"GLM-5.4 context_ranks must be a positive integer, got {context_ranks!r}")
-    unit = PAGE_RECORDS * context_ranks
-    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % unit != 0:
-        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {unit}, got {page_tokens!r}")
+    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
+        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
     if type(loop_swa_window) is not int or loop_swa_window <= 0:
         raise ValueError(f"GLM-5.4 loop_swa_window must be a positive integer, got {loop_swa_window!r}")
-    blocks_per_page = page_tokens // unit
+    blocks_per_page = page_tokens // PAGE_RECORDS
     swa_pages_per_slot = max(1, math.ceil(loop_swa_window / page_tokens))
     swa_blocks_per_slot = swa_pages_per_slot * blocks_per_page
     return blocks_per_page, swa_pages_per_slot, swa_blocks_per_slot
@@ -62,7 +58,6 @@ def continuation_layout(
     page_tokens: int = DEFAULT_PAGE_TOKENS,
     mtp: bool = False,
     paged_swa: bool = False,
-    context_ranks: int = 1,
 ) -> StateLayout:
     """Build the per-request continuation byte layout for GLM-5.4.
 
@@ -71,17 +66,17 @@ def continuation_layout(
       - Partial logical latent pages for all 78 full-context MLA layers.
       - Partial logical index pages for the 21 full-indexer layers only.
       - Cycle-1 sliding-window latent storage for the 28 loop layers (26..53):
-        a complete window ring per slot in ring mode (``paged_swa=False``) or
-        one partial logical page in paged mode (``paged_swa=True``).
+        a complete ``(loop_swa_window, 656)`` ring stored directly in the
+        continuation row in ring mode (``paged_swa=False``), or one partial
+        logical page in paged mode (``paged_swa=True``).
       - Two trailing draft latent and index pages when MTP speculation is enabled.
       - Per-request ``last_hidden`` (BF16 ``[6144]``), ``consumed_tokens``
         (int64 ``[1]``), and ``mrope_delta`` (int64 ``[1]``).
     """
     text = _resolve_text_config(config)
-    blocks_per_page, _, swa_blocks_per_slot = resolve_page_geometry(
+    blocks_per_page, _, _ = resolve_page_geometry(
         page_tokens,
         loop_swa_window=text.loop_swa_window,
-        context_ranks=context_ranks,
     )
     latent_page_shape = (
         (PAGE_RECORDS, LATENT_RECORD_BYTES)
@@ -105,7 +100,7 @@ def continuation_layout(
                 regions.append(
                     (
                         f"layer{layer_idx}.loop1.latent",
-                        (swa_blocks_per_slot, PAGE_RECORDS, LATENT_RECORD_BYTES),
+                        (text.loop_swa_window, LATENT_RECORD_BYTES),
                         torch.uint8,
                     )
                 )
@@ -124,16 +119,47 @@ def continuation_layout(
 
 @dataclass(frozen=True)
 class LoopMLAState:
-    """Cycle-1 sliding-window latent cache for one physical loop layer (26..53)."""
+    """Cycle-1 sliding-window latent cache for one physical loop layer (26..53).
+
+    In ring mode (``ring_capacity > 0``), ``cache`` has shape
+    ``(state_rows, window_tokens, 656)`` uint8—either a strided view directly
+    into ``state_pool`` (stride ``(layout.row_bytes, 656, 1)`` spanning Helios's
+    dynamic ``STATE_ROWS`` extent) or a contiguous standalone tensor. In paged
+    mode (``ring_capacity == 0``), ``cache`` has shape
+    ``(pages * blocks_per_page, 64, 656)`` uint8 inside ``KV_PAGES``.
+    """
 
     cache: torch.Tensor
     window_tokens: int = LOOP_SWA_WINDOW
-    pages_per_slot: int = 2
+    pages_per_slot: int = 1
     ring_capacity: int = LOOP_SWA_WINDOW
 
     @property
     def latent(self) -> torch.Tensor:
         return self.cache
+
+    @classmethod
+    def allocate_ring(
+        cls,
+        slots: int,
+        device,
+        *,
+        window_tokens: int = LOOP_SWA_WINDOW,
+    ) -> LoopMLAState:
+        if type(slots) is not int or slots <= 0:
+            raise ValueError(f"GLM-5.4 ring SWA state requires positive slot capacity, got {slots!r}")
+        if type(window_tokens) is not int or window_tokens <= 0:
+            raise ValueError(f"GLM-5.4 loop SWA window_tokens must be positive, got {window_tokens!r}")
+        return cls(
+            cache=torch.zeros(
+                (slots, window_tokens, LATENT_RECORD_BYTES),
+                dtype=torch.uint8,
+                device=device,
+            ),
+            window_tokens=window_tokens,
+            pages_per_slot=1,
+            ring_capacity=window_tokens,
+        )
 
     @classmethod
     def allocate(
@@ -144,18 +170,15 @@ class LoopMLAState:
         page_tokens: int = DEFAULT_PAGE_TOKENS,
         window_tokens: int = LOOP_SWA_WINDOW,
         pages_per_slot: int | None = None,
-        ring_capacity: int | None = None,
-        context_ranks: int = 1,
+        ring_capacity: int = 0,
     ) -> LoopMLAState:
         if type(pages) is not int or pages <= 0:
             raise ValueError(f"GLM-5.4 loop SWA state requires positive page capacity, got {pages!r}")
         blocks_per_page, default_pages_per_slot, _ = resolve_page_geometry(
             page_tokens,
             loop_swa_window=window_tokens,
-            context_ranks=context_ranks,
         )
         resolved_pages_per_slot = default_pages_per_slot if pages_per_slot is None else pages_per_slot
-        resolved_ring_capacity = window_tokens if ring_capacity is None else ring_capacity
         return cls(
             cache=torch.zeros(
                 (pages * blocks_per_page, PAGE_RECORDS, LATENT_RECORD_BYTES),
@@ -164,7 +187,7 @@ class LoopMLAState:
             ),
             window_tokens=window_tokens,
             pages_per_slot=resolved_pages_per_slot,
-            ring_capacity=resolved_ring_capacity,
+            ring_capacity=ring_capacity,
         )
 
 
@@ -175,7 +198,6 @@ class MLAState:
     cache: torch.Tensor
     index: IndexState | None = None
     loop: LoopMLAState | None = None
-    peers: torch.Tensor | None = None
 
     @property
     def latent(self) -> torch.Tensor:
@@ -198,41 +220,35 @@ class MLAState:
         page_tokens: int = DEFAULT_PAGE_TOKENS,
         full_indexer: bool = True,
         loop_pages: int | None = None,
+        loop_slots: int | None = None,
         loop_window_tokens: int = LOOP_SWA_WINDOW,
-        loop_pages_per_slot: int | None = None,
-        loop_ring_capacity: int | None = None,
-        context_ranks: int = 1,
     ) -> MLAState:
         if type(pages) is not int or pages <= 0:
             raise ValueError(f"GLM-5.4 MLA state requires positive page capacity, got {pages!r}")
+        if loop_pages is not None and loop_slots is not None:
+            raise ValueError("GLM-5.4 MLA state accepts either loop_pages (paged SWA) or loop_slots (ring SWA)")
         blocks_per_page, _, _ = resolve_page_geometry(
             page_tokens,
             loop_swa_window=loop_window_tokens,
-            context_ranks=context_ranks,
         )
         cache = torch.zeros(
             (pages * blocks_per_page, PAGE_RECORDS, LATENT_RECORD_BYTES),
             dtype=torch.uint8,
             device=device,
         )
-        index = (
-            IndexState.allocate(pages, device, page_tokens=page_tokens, context_ranks=context_ranks)
-            if full_indexer
-            else None
-        )
-        loop = (
-            LoopMLAState.allocate(
+        index = IndexState.allocate(pages, device, page_tokens=page_tokens) if full_indexer else None
+        if loop_slots is not None:
+            loop = LoopMLAState.allocate_ring(loop_slots, device, window_tokens=loop_window_tokens)
+        elif loop_pages is not None:
+            loop = LoopMLAState.allocate(
                 loop_pages,
                 device,
                 page_tokens=page_tokens,
                 window_tokens=loop_window_tokens,
-                pages_per_slot=loop_pages_per_slot,
-                ring_capacity=loop_ring_capacity,
-                context_ranks=context_ranks,
+                ring_capacity=0,
             )
-            if loop_pages is not None
-            else None
-        )
+        else:
+            loop = None
         return cls(cache=cache, index=index, loop=loop)
 
 
@@ -261,26 +277,12 @@ class DecoderState:
         *,
         page_tokens: int = DEFAULT_PAGE_TOKENS,
         slots: int = 2,
-        swa_pages: int | None = None,
         paged_swa: bool = False,
-        context_ranks: int = 1,
     ) -> DecoderState:
         text = _resolve_text_config(config)
-        _, swa_pages_per_slot, _ = resolve_page_geometry(
-            page_tokens,
-            loop_swa_window=text.loop_swa_window,
-            context_ranks=context_ranks,
-        )
-        if paged_swa:
-            resolved_swa_pages = pages if swa_pages is None else swa_pages
-            if resolved_swa_pages != pages:
-                raise ValueError("paged SWA requires swa_pages to match full-bank pages")
-            ring_capacity = 0
-        else:
-            if type(slots) is not int or slots <= 0:
-                raise ValueError(f"GLM-5.4 ring SWA requires positive slot count, got {slots!r}")
-            resolved_swa_pages = slots * swa_pages_per_slot if swa_pages is None else swa_pages
-            ring_capacity = text.loop_swa_window
+        resolve_page_geometry(page_tokens, loop_swa_window=text.loop_swa_window)
+        if not paged_swa and (type(slots) is not int or slots <= 0):
+            raise ValueError(f"GLM-5.4 ring SWA requires positive slot count, got {slots!r}")
         layers = []
         for idx in range(text.num_hidden_layers):
             in_loop = text.loop_start_layer <= idx < text.loop_end_layer
@@ -290,11 +292,9 @@ class DecoderState:
                     device,
                     page_tokens=page_tokens,
                     full_indexer=is_full_indexer_layer(text, idx),
-                    loop_pages=resolved_swa_pages if in_loop else None,
+                    loop_pages=(pages if in_loop and paged_swa else None),
+                    loop_slots=(slots if in_loop and not paged_swa else None),
                     loop_window_tokens=text.loop_swa_window,
-                    loop_pages_per_slot=swa_pages_per_slot,
-                    loop_ring_capacity=ring_capacity,
-                    context_ranks=context_ranks,
                 )
             )
         return cls(
@@ -334,7 +334,7 @@ class DecoderMetadata:
         device,
         *,
         samples: int | None = None,
-        swa_blocks: int = 2,
+        swa_blocks: int = 1,
         steering: bool = False,
     ) -> DecoderMetadata:
         sample_count = sequences if samples is None else samples

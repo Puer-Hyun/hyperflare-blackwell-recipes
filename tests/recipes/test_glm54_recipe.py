@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -21,17 +22,11 @@ from ignition import planning
 from ignition.cli import parse_args, preparation
 from ignition.cli.config import Configuration
 from ignition.errors import CapacityError, UsageError
-from ignition.parameters import ParameterContext, ParameterScope, SpeculationParameters
 from ignition.preparation import contract as ignition_contract
 from ignition.preparation import rebuild_manifest
 from ignition.preparation import runtime_core_pb2 as proto
 from ignition.preparation.execution import GraphSignature
 
-from hyperflare_recipes.parameters import (
-    ContextParallelParameters,
-    StreamOverlapParameters,
-    TieredMoeOffloadParameters,
-)
 from hyperflare_recipes.recipes import aliases, recipes, resolve
 from hyperflare_recipes.recipes.glm54 import contract as glm54_contract
 from hyperflare_recipes.recipes.glm54.model import (
@@ -52,10 +47,22 @@ from hyperflare_recipes.recipes.glm54.recipe import (
 from hyperflare_recipes.recipes.glm54.state import continuation_layout
 
 ROOT = Path(__file__).resolve().parents[2]
-HUB = Path.home() / ".cache/huggingface/hub"
 GIB = 1 << 30
 MIB = 1 << 20
 SM120_96G_BYTES = int(95.59 * GIB)
+
+
+def _find_cached_hub(model) -> Path | None:
+    candidates: list[Path] = []
+    if env_hub := os.environ.get("HF_HUB_CACHE"):
+        candidates.append(Path(env_hub))
+    if env_home := os.environ.get("HF_HOME"):
+        candidates.append(Path(env_home) / "hub")
+    candidates.extend((Path("/data/cache/huggingface/hub"), Path.home() / ".cache/huggingface/hub"))
+    for root in candidates:
+        if model.cached(root):
+            return root
+    return None
 
 
 def _gpu(index: int, free_bytes: int, capability: tuple[int, int] = (12, 0), *, total_bytes: int | None = None):
@@ -122,11 +129,12 @@ def test_glm54_registration_aliases_and_lazy_import():
 
 def test_glm54_cached_checkpoint_bytes_match_declaration():
     model = resolve("glm-5.4-nvfp4")
-    if not model.cached(HUB):
+    hub = _find_cached_hub(model)
+    if hub is None:
         pytest.skip("RadixArk/GLM-5.4-NVFP4 is not cached locally")
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 
-    tensors = inspect_indexed_checkpoint(model.snapshot(HUB)).tensors
+    tensors = inspect_indexed_checkpoint(model.snapshot(hub)).tensors
     ckpt = model.checkpoint
     assert ckpt.stored_bytes == sum(t.nbytes for t in tensors.values())
     assert ckpt.device_bytes == ckpt.stored_bytes
@@ -188,7 +196,7 @@ def test_planner_accepts_tp8_resident_on_95g_sm120_and_tp4_resident_on_180g():
     assert tp8_plan.fits
     assert tp8_plan.world_size == 8
     assert 51.0 * GIB < tp8_plan.weights_bytes < 52.5 * GIB
-    assert tp8_plan.page_tokens == 64 * 8 == 512
+    assert tp8_plan.page_tokens == 64
 
     # 4x 180 GiB SM120 and 4x 180 GiB SM103 both accept TP4 resident.
     for capability in ((12, 0), (10, 3)):
@@ -198,7 +206,7 @@ def test_planner_accepts_tp8_resident_on_95g_sm120_and_tp4_resident_on_180g():
         )
         assert tp4_plan.fits
         assert tp4_plan.world_size == 4
-        assert tp4_plan.page_tokens == 64 * 4 == 256
+        assert tp4_plan.page_tokens == 64
 
 
 # ---------------------------------------------------------------------------
@@ -221,7 +229,6 @@ def test_glm54_parameters_cli_resolution_and_validation(tmp_path):
     assert defaults.draft_quantization.draft_head_quantization == "nvfp4"
     assert defaults.host_embedding is False
     assert defaults.paged_swa is False
-    assert defaults.context_parallel.enabled is True
     assert defaults.stream_overlap.enabled is True
 
     overridden = _resolve_cli(
@@ -238,7 +245,6 @@ def test_glm54_parameters_cli_resolution_and_validation(tmp_path):
             "bf16",
             "--host-embedding",
             "--paged-swa",
-            "--no-context-parallel",
             "--no-stream-overlap",
         ],
         configuration=configuration,
@@ -250,7 +256,6 @@ def test_glm54_parameters_cli_resolution_and_validation(tmp_path):
     assert overridden.draft_quantization.draft_head_quantization == "bf16"
     assert overridden.host_embedding is True
     assert overridden.paged_swa is True
-    assert overridden.context_parallel.enabled is False
     assert overridden.stream_overlap.enabled is False
 
     # --no-mtp clears draft quantization and rejects explicit draft flags.
@@ -347,7 +352,6 @@ def test_glm54_manifest_reproduction_and_to_dict(monkeypatch):
 
     # Default parameters
     default_plan = planning.plan(model.recipe, model.checkpoint, gpus, parameters=model.recipe.parameters, reserve_bytes=0)
-    default_ctx = default_plan.parameter_context
     default_dict = default_plan.to_dict()
     assert default_dict["online_mxfp8"] is True
     assert default_dict["compress_expert_scales"] is True
@@ -490,40 +494,35 @@ def test_glm54_config_and_model_tree_invariants(tmp_path):
 @pytest.mark.parametrize("world_size", [4, 8])
 @pytest.mark.parametrize("mtp", [False, True])
 @pytest.mark.parametrize("paged_swa", [False, True])
-@pytest.mark.parametrize("context_parallel", [True, False])
-def test_glm54_rank_costs_match_continuation_layout_and_page_bytes(world_size, mtp, paged_swa, context_parallel):
+def test_glm54_rank_costs_match_continuation_layout_and_page_bytes(world_size, mtp, paged_swa):
+    from hyperflare_recipes.recipes.glm54.bootstrap import PreparationConfig
+
     cfg = Glm54Config(text_config=Glm54TextConfig())
     params = replace(
         RECIPE.parameters if mtp else RECIPE.parameters.without_speculation(),
         paged_swa=paged_swa,
-        context_parallel=ContextParallelParameters(enabled=context_parallel),
     )
     gpus = tuple(_gpu(i, 180 * GIB, (12, 0)) for i in range(world_size))
     plan = planning.fit(RECIPE, RECIPE.checkpoints[0], gpus, parameters=params, reserve_bytes=0)
+    prep = PreparationConfig(parameters=params, devices=tuple(range(world_size)))
 
-    context_ranks = world_size if context_parallel else 1
-    expected_page_tokens = 64 * context_ranks
-    assert plan.page_tokens == expected_page_tokens
+    assert plan.page_tokens == prep.page_tokens == 64
 
     layout = continuation_layout(
         cfg,
-        page_tokens=expected_page_tokens,
+        page_tokens=plan.page_tokens,
         mtp=mtp,
         paged_swa=paged_swa,
-        context_ranks=context_ranks,
     )
     expected_page_bytes = page_bytes(
         cfg,
-        page_tokens=expected_page_tokens,
+        page_tokens=plan.page_tokens,
         mtp=mtp,
         paged_swa=paged_swa,
-        context_ranks=context_ranks,
     )
     assert plan.costs.state_row_bytes == layout.row_bytes
     assert plan.costs.page_bytes == expected_page_bytes
-    assert swa_slot_bytes(cfg, page_tokens=expected_page_tokens, context_ranks=context_ranks) == (
-        1_175_552 if context_parallel else 2_351_104
-    )
+    assert swa_slot_bytes(cfg) == 2_351_104
 
 
 def test_glm54_checkpoint_encoding():
@@ -532,6 +531,9 @@ def test_glm54_checkpoint_encoding():
     assert latent_enc == expected_latent
     assert (
         glm54_contract.checkpoint_encoding("layer0.latent_page", torch.uint8, (64, 656)) == expected_latent
+    )
+    assert (
+        glm54_contract.checkpoint_encoding("layer26.loop1.latent", torch.uint8, (128, 656)) == expected_latent
     )
     assert (
         glm54_contract.checkpoint_encoding("cache.0.index", torch.uint8, (4, 64, 132))
@@ -551,8 +553,7 @@ def test_glm54_checkpoint_encoding():
 @pytest.mark.parametrize("paged_swa", [False, True])
 def test_glm54_pool_history_regions_and_helios_contract(mtp, paged_swa):
     cfg = Glm54Config(text_config=Glm54TextConfig())
-    context_ranks = 4
-    pt = 64 * context_ranks
+    pt = 64
     pool = ContinuationPool.allocate(
         cfg,
         slots=5,
@@ -561,12 +562,20 @@ def test_glm54_pool_history_regions_and_helios_contract(mtp, paged_swa):
         page_tokens=pt,
         mtp=mtp,
         paged_swa=paged_swa,
-        context_ranks=context_ranks,
     )
     assert len(pool.decoder.layers) == 78
     assert len(pool.decoder.loop_layers) == 28
     assert len(pool.decoder.full_indexer_layers) == 21
     assert (pool.draft is not None) is mtp
+
+    # Ring-mode cycle-1 SWA caches are strided views directly into state_pool spanning all rows.
+    first_loop = pool.loop_layer(26)
+    if paged_swa:
+        assert tuple(first_loop.cache.shape) == (4, 64, 656)
+        assert first_loop.cache.is_contiguous()
+    else:
+        assert tuple(first_loop.cache.shape) == (5, 128, 656)
+        assert tuple(first_loop.cache.stride()) == (pool.layout.row_bytes, 656, 1)
 
     buffers: dict[str, torch.Tensor] = {
         "state_pool": pool.backing,
@@ -576,8 +585,8 @@ def test_glm54_pool_history_regions_and_helios_contract(mtp, paged_swa):
     if mtp:
         buffers["draft_page_tables"] = torch.empty((4, 16), dtype=torch.int32, device="meta")
 
-    regions = pool.history_regions(buffers, replicated=False, context_ranks=context_ranks)
-    expected_count = 129 if mtp else 127
+    regions = pool.history_regions(buffers, replicated=True)
+    expected_count = (129 if mtp else 127) if paged_swa else (101 if mtp else 99)
     assert len(regions) == expected_count
 
     loop_regions = [r for r in regions if ".loop1.latent" in r["storage"]["buffer"]]
@@ -588,23 +597,15 @@ def test_glm54_pool_history_regions_and_helios_contract(mtp, paged_swa):
     ]
     index_regions = [r for r in regions if r["storage"]["buffer"].endswith(".index")]
 
-    assert len(loop_regions) == 28
+    assert len(loop_regions) == (28 if paged_swa else 0)
     assert len(full_latent_regions) == (79 if mtp else 78)
     assert len(index_regions) == (22 if mtp else 21)
 
-    for r in full_latent_regions + index_regions:
+    for r in full_latent_regions + index_regions + loop_regions:
         assert r["kind"] == proto.PAGED_LATENT
         assert r["window_tokens"] == 0
-        assert r["tokens_per_record"] == context_ranks
-
-    for r in loop_regions:
-        if paged_swa:
-            assert r["kind"] == proto.PAGED_LATENT
-            assert r["window_tokens"] == 0
-        else:
-            assert r["kind"] == proto.SLIDING_WINDOW
-            assert r["window_tokens"] == 128
-        assert r["tokens_per_record"] == context_ranks
+        assert r["tokens_per_record"] == 1
+        assert r["replicated"] is True
 
     # Verify full Helios ModelContract assembly passes Protobuf schema validation.
     signatures = {

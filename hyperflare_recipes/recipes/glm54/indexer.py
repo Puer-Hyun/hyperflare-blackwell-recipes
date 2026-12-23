@@ -35,13 +35,10 @@ INDEX_K_NORM_EPS = 1e-6
 _SELECT_ROWS = 512
 
 
-def _validate_blocks_per_page(page_tokens: int, *, context_ranks: int = 1) -> int:
-    if type(context_ranks) is not int or context_ranks < 1:
-        raise ValueError(f"context_ranks must be a positive integer, got {context_ranks!r}")
-    unit = PAGE_RECORDS * context_ranks
-    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % unit != 0:
-        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {unit}, got {page_tokens!r}")
-    return page_tokens // unit
+def _validate_blocks_per_page(page_tokens: int) -> int:
+    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
+        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
+    return page_tokens // PAGE_RECORDS
 
 
 def _logical_to_physical_slots(
@@ -76,11 +73,10 @@ class IndexState:
         device,
         *,
         page_tokens: int = PAGE_RECORDS,
-        context_ranks: int = 1,
     ) -> IndexState:
         if type(pages) is not int or pages <= 0:
             raise ValueError(f"GLM-5.4 index state requires positive page capacity, got {pages!r}")
-        blocks_per_page = _validate_blocks_per_page(page_tokens, context_ranks=context_ranks)
+        blocks_per_page = _validate_blocks_per_page(page_tokens)
         return cls(
             torch.zeros(
                 (pages * blocks_per_page, PAGE_RECORDS, INDEX_RECORD_BYTES),
@@ -114,7 +110,7 @@ class IndexMetadata:
         blocks: int,
         device,
         *,
-        swa_blocks: int = 2,
+        swa_blocks: int = 1,
     ) -> IndexMetadata:
         if any(type(v) is not int or v <= 0 for v in (tokens, sequences, blocks, swa_blocks)):
             raise ValueError("GLM-5.4 index metadata requires positive integer capacities")
@@ -157,14 +153,13 @@ class IndexScratch:
         device,
         *,
         page_tokens: int = PAGE_RECORDS,
-        context_ranks: int = 1,
         empty: bool = False,
     ) -> IndexScratch:
         if type(tokens) is not int or tokens <= 0 or type(blocks) is not int or blocks <= 0:
             raise ValueError("GLM-5.4 index scratch requires positive token and block capacities")
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 index scratch requires mode 'decode' or 'prefill', got {mode!r}")
-        blocks_per_page = _validate_blocks_per_page(page_tokens, context_ranks=context_ranks)
+        blocks_per_page = _validate_blocks_per_page(page_tokens)
         index_blocks = blocks * blocks_per_page
         alloc = torch.empty if empty else torch.zeros
         table_rows = 1 if mode == "prefill" else tokens
@@ -280,7 +275,7 @@ class PreparedGlm54Indexer:
                 "qk_rope_head_dim=64, and index_topk=2048"
             )
 
-        blocks_per_page = _validate_blocks_per_page(page_tokens, context_ranks=1)
+        blocks_per_page = _validate_blocks_per_page(page_tokens)
         logical_blocks = int(metadata.block_table.shape[1])
         index_blocks = logical_blocks * blocks_per_page
         expected_table_rows = 1 if mode == "prefill" else rows

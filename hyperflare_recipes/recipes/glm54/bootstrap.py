@@ -35,7 +35,6 @@ from hyperflare_recipes.components.prompt_logprobs import (
 )
 from hyperflare_recipes.components.weights import transient_storage_context
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
-from hyperflare_recipes.parameters import ContextParallelParameters
 from ignition.components.capacity import (
     batch_capacities,
     prefill_capacities,
@@ -73,7 +72,7 @@ from .pool import ContinuationPool, page_bytes
 from .recipe import RECIPE, Glm54Parameters
 from .speculative import PreparedPrefill, PreparedSpeculativeDecode, SpeculativePreparation
 from .stack import DecoderScratch, PreparedGlm54Stack
-from .state import DecoderMetadata, continuation_layout, resolve_page_geometry
+from .state import DecoderMetadata, continuation_layout
 from .weights import ModelWeights
 
 _COMPILED_KINDS = (
@@ -97,7 +96,6 @@ def _default_parameters() -> Glm54Parameters:
     return replace(
         RECIPE.parameters.without_speculation(),
         max_concurrency=4,
-        context_parallel=ContextParallelParameters(enabled=False),
     )
 
 
@@ -172,10 +170,6 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def mtp(self) -> bool:
         return self.parameters.speculation is not None
-
-    @property
-    def context_parallel(self) -> bool:
-        return self.parameters.context_parallel.enabled
 
     @property
     def stream_overlap(self) -> bool:
@@ -540,12 +534,10 @@ def prepare_rank(
 
     # GLM-5.4 attention, indexer, batch metadata, and stack operate on replicated 64-record KV planes.
     page_tokens = config.page_tokens
-    context_ranks = 1
     virtual_pages = None
     session = None
     collective = prefill_collective = vocabulary_collective = None
     scoring = None
-    shared_pages: list[object] = []
 
     try:
         with phase(progress, "Allocate model state and collectives"):
@@ -554,7 +546,6 @@ def prepare_rank(
                 page_tokens=page_tokens,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
-                context_ranks=context_ranks,
             )
             # Native loading sizes a core's continuation rows and KV pages from the serving host's
             # memory within their virtual extents. A core backs only preparation rows and pages.
@@ -572,7 +563,6 @@ def prepare_rank(
                 page_tokens=page_tokens,
                 mtp=config.mtp,
                 paged_swa=config.paged_swa,
-                context_ranks=context_ranks,
             )
             total_device_bytes = torch.cuda.mem_get_info(device)[1]
             max_cache_pages = minimum_across_ranks(total_device_bytes // per_page_bytes, group)
@@ -592,7 +582,6 @@ def prepare_rank(
                 storage=core_storage,
                 maximum_pages=max_cache_pages,
                 maximum_rows=max_state_rows if core_storage is not None else None,
-                context_ranks=context_ranks,
                 virtual=virtual_pages,
             )
             requests = DeviceRequestState.allocate(device, vocab_size=vocab_size, capacity=slots)
@@ -601,7 +590,6 @@ def prepare_rank(
                 blocks,
                 device,
                 capacity=slots,
-                prefill_positions=False,
                 steering=False,
             )
             admission = AdmissionBuffers.allocate(device, vocab_size=vocab_size, capacity=slots)
@@ -826,12 +814,7 @@ def prepare_rank(
             + (len(config.batch_capacities) if False in graph_modes else 0)
             + (len(config.speculative_shapes) if config.mtp else 0)
         )
-        _, _, swa_blocks_per_slot = resolve_page_geometry(
-            page_tokens,
-            loop_swa_window=text_config.loop_swa_window,
-            context_ranks=context_ranks,
-        )
-        swa_blocks = blocks if config.paged_swa else swa_blocks_per_slot
+        swa_blocks = blocks if config.paged_swa else 1
         memory(f"after model state (continuation {pool.backing.nbytes >> 20} MiB, {state_rows} rows)")
 
         with phase(progress, "Construct graph catalog", total=graph_count) as stage:
@@ -907,6 +890,7 @@ def prepare_rank(
                                 max_cache_pages=max_cache_pages,
                                 scoring=scoring if graph_kind == "scored_prefill" else None,
                                 sample=sample,
+                                memory_capacity=pool.memory_capacity,
                             )
                             batch = PreparedBatch(
                                 inputs,
@@ -938,7 +922,7 @@ def prepare_rank(
                                 fields = tuple(
                                     field
                                     for field in mode_inputs
-                                    if field not in ("token_ids", "query_lengths", "prefill_positions")
+                                    if field not in ("token_ids", "query_lengths")
                                 )
                             add(
                                 name,
@@ -952,7 +936,7 @@ def prepare_rank(
 
             if speculation is not None:
                 spec_inputs = tuple(
-                    field for field in forward_inputs if field not in ("token_ids", "prefill_positions")
+                    field for field in forward_inputs if field != "token_ids"
                 )
                 for batch_size, width in sorted(
                     config.speculative_shapes,
@@ -1131,7 +1115,7 @@ def prepare_rank(
             from b12x.preparation import compile_only_launches
 
             with compile_only_launches():
-                pool.replace_pages(pages, metadata_mode=deferred_mode(), ranks=context_ranks)
+                pool.replace_pages(pages, metadata_mode=deferred_mode())
                 for name, forward in forwards.items():
                     target = forward.forward if isinstance(forward, PreparedScoredPrefill) else forward
                     if signatures[name].kind in _COMPILED_KINDS and hasattr(target, "rebind_pages"):
@@ -1144,7 +1128,7 @@ def prepare_rank(
                 elif virtual_pages is not None:
                     virtual_pages.grow("KV_PAGES", pages)
                 else:
-                    shared_pages.extend(pool.replace_pages(pages, ranks=context_ranks))
+                    pool.replace_pages(pages)
                     rebind_pages()
                 pool.memory_capacity[1] = pages
                 stage.update(
@@ -1246,7 +1230,7 @@ def prepare_rank(
             "tuning": tuning,
             "compiled_decoder": config.compile_decoder,
             "breakdown": breakdown,
-            "state_row_bytes": pool.backing.nbytes // max(1, state_rows + 1),
+            "state_row_bytes": pool.layout.row_bytes,
             "paged_swa": config.paged_swa,
             "host_embedding": config.host_embedding,
             "online_mxfp8": config.online_mxfp8,
@@ -1268,7 +1252,7 @@ def prepare_rank(
         else:
             eos_token_ids = list(weights.config.eos_token_id)
 
-        cache_regions = pool.history_regions(buffers, replicated=True, context_ranks=context_ranks)
+        cache_regions = pool.history_regions(buffers, replicated=True)
         buffers["request_pending_token"] = requests.pending_token
         server_config = {
             "identity": identity,
@@ -1370,7 +1354,6 @@ def prepare_rank(
                 scoring,
                 *tiered.close_resources(),
                 host_embed_close,
-                *shared_pages,
                 virtual_pages,
                 prefill_collective,
                 vocabulary_collective,
@@ -1396,7 +1379,6 @@ def prepare_rank(
                 )
                 else None
             ),
-            *shared_pages,
             virtual_pages,
             prefill_collective,
             vocabulary_collective,

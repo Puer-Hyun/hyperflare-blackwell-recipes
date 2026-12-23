@@ -1462,7 +1462,7 @@ def _populate_single_seq_metadata(
         idx.swa_block_table.copy_(idx.block_table)
     else:
         idx.swa_token_slots.copy_(compute_swa_token_slots(idx.positions, idx.requests, idx.state_slots))
-        idx.swa_block_table.copy_(compute_swa_block_table(idx.state_slots, swa_blocks_per_slot=2))
+        idx.swa_block_table.copy_(compute_swa_block_table(idx.state_slots, swa_blocks_per_slot=1))
 
 
 def _permuted_block_table(blocks: int, *, seed: int, device: torch.device) -> torch.Tensor:
@@ -1487,7 +1487,7 @@ def test_looped_stack_parity_and_inactive_rows(paged_swa: bool):
     seq_len = 192
     decode_steps = 5
     blocks = 8
-    swa_blocks = blocks if paged_swa else 2
+    swa_blocks = blocks if paged_swa else 1
     state = DecoderState.allocate(config, pages=blocks, device=device, slots=4, paged_swa=paged_swa)
     block_table = _permuted_block_table(blocks, seed=77, device=device)
 
@@ -1610,7 +1610,7 @@ def test_looped_stack_parity_and_inactive_rows(paged_swa: bool):
                 compute_swa_token_slots(meta_inactive.indexed.positions, meta_inactive.indexed.requests, meta_inactive.indexed.state_slots)
             )
             meta_inactive.indexed.swa_block_table.copy_(
-                compute_swa_block_table(meta_inactive.indexed.state_slots, swa_blocks_per_slot=2)
+                compute_swa_block_table(meta_inactive.indexed.state_slots, swa_blocks_per_slot=1)
             )
 
         mixed_hidden, mixed_logits, _, _ = inactive_stack(meta_inactive)
@@ -1623,8 +1623,8 @@ def test_looped_stack_parity_and_inactive_rows(paged_swa: bool):
             for layer_idx in range(config.text_config.loop_start_layer, config.text_config.loop_end_layer):
                 loop_cache = state.layers[layer_idx].loop.cache
                 # Null slot 0 and unused slots 2..3 remain bit-identical to pre-step snapshot.
-                assert torch.equal(loop_cache[:2], snapshot[f"layer{layer_idx}.loop1_latent_cache"][:2])
-                assert torch.equal(loop_cache[4:], snapshot[f"layer{layer_idx}.loop1_latent_cache"][4:])
+                assert torch.equal(loop_cache[:1], snapshot[f"layer{layer_idx}.loop1_latent_cache"][:1])
+                assert torch.equal(loop_cache[2:], snapshot[f"layer{layer_idx}.loop1_latent_cache"][2:])
 
 
 @pytest.mark.parametrize("paged_swa", [False, True], ids=["ring_swa", "paged_swa"])
@@ -1639,7 +1639,7 @@ def test_looped_stack_multichunk_prefill_continuity(paged_swa: bool):
     chunk_a, chunk_b = 100, 92
     total_len = chunk_a + chunk_b
     blocks = 8
-    swa_blocks = blocks if paged_swa else 2
+    swa_blocks = blocks if paged_swa else 1
     block_table = _permuted_block_table(blocks, seed=88, device=device)
 
     prompt = _random_tokens(total_len, seed=5403, device=device)
@@ -1776,8 +1776,8 @@ def test_looped_stack_4096_token_ring_swa_prefill_and_decode():
         autotune_effort="off",
     ) as session:
         session.register_scratch(arena)
-        meta_ring_p = DecoderMetadata.allocate(prefill_len, 1, blocks, device, samples=1, swa_blocks=2)
-        meta_ring_d = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=2)
+        meta_ring_p = DecoderMetadata.allocate(prefill_len, 1, blocks, device, samples=1, swa_blocks=1)
+        meta_ring_d = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=1)
         meta_paged_p = DecoderMetadata.allocate(prefill_len, 1, blocks, device, samples=1, swa_blocks=blocks)
         meta_paged_d = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=blocks)
 
@@ -1810,7 +1810,7 @@ def test_looped_stack_4096_token_ring_swa_prefill_and_decode():
             session=session, name="paged_d1", workspace=arena,
         )
         assert ring_prefill._use_ring_swa_staging is True
-        assert ring_prefill._chunk_swa_blocks == (128 + prefill_len + PAGE_RECORDS - 1) // PAGE_RECORDS
+        assert ring_prefill._chunk_swa_blocks == (128 + prefill_len + LOOP_SWA_WINDOW - 1) // LOOP_SWA_WINDOW
         assert paged_prefill._use_ring_swa_staging is False
 
         for op in (ring_prefill, ring_decode, paged_prefill, paged_decode):
@@ -1836,8 +1836,8 @@ def test_looped_stack_4096_token_ring_swa_prefill_and_decode():
         # Untouched ring slots (reserved null slot 0 and idle slot 2) must stay zero.
         for loop_idx in range(config.text_config.loop_start_layer, config.text_config.loop_end_layer):
             ring_cache = state_ring.layers[loop_idx].loop.cache
-            assert not ring_cache[:2].count_nonzero(), f"layer {loop_idx} null SWA ring slot mutated"
-            assert not ring_cache[4:].count_nonzero(), f"layer {loop_idx} idle SWA ring slot mutated"
+            assert not ring_cache[:1].count_nonzero(), f"layer {loop_idx} null SWA ring slot mutated"
+            assert not ring_cache[2:].count_nonzero(), f"layer {loop_idx} idle SWA ring slot mutated"
 
         # Decode across pos=4096 (4096 % 128 == 0 ring wrap) and pos=4097.
         next_token = int(l_paged.argmax().item())
@@ -1941,8 +1941,8 @@ def test_weight_diet_csf_mxfp8_host_embed_and_mtp_fullgraph_parity():
     arena = ScratchArena(device)
 
     with PreparationSession(device=device, autotune=False) as session:
-        meta_prefill = DecoderMetadata.allocate(seq_len, 1, blocks, device, samples=1, swa_blocks=2)
-        meta_decode = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=2)
+        meta_prefill = DecoderMetadata.allocate(seq_len, 1, blocks, device, samples=1, swa_blocks=1)
+        meta_decode = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=1)
         feedback_buf = torch.empty((seq_len, HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
 
         prefill_stack = PreparedGlm54Stack(
@@ -2153,12 +2153,13 @@ def test_graph_capture_scratch_poisoning_zero_alloc_and_speculative_b2_w4():
                 prefill_tokens=prefill_cap, decode_tokens=spec_batch * spec_width,
             )
 
-            meta_prefill = DecoderMetadata.allocate(prefill_cap, 1, blocks, device, samples=1, swa_blocks=2)
+            meta_prefill = DecoderMetadata.allocate(prefill_cap, 1, blocks, device, samples=1, swa_blocks=1)
             prefill_feedback = torch.empty((prefill_cap, HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
             prefill_decoder = PreparedGlm54Stack(
                 weights, prefill_scratch, pool.decoder, meta_prefill, mode="prefill",
                 runtime=None, vocabulary_runtime=None, coordinator=None,
                 session=session, name="prefill160", workspace=arena, feedback=prefill_feedback,
+                memory_capacity=pool.memory_capacity,
             )
             prefill_batch = PreparedBatch(inputs, requests, meta_prefill, mode="prefill", shard=weights.shard, pool=pool)
             prefill_gen = PreparedGeneration(
@@ -2167,11 +2168,12 @@ def test_graph_capture_scratch_poisoning_zero_alloc_and_speculative_b2_w4():
             )
             prefill_op = PreparedPrefill(spec_prep, prefill_gen, "prefill160")
 
-            meta_decode = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=2)
+            meta_decode = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=1)
             decode_decoder = PreparedGlm54Stack(
                 weights, decode_scratch.rows(1, "decode", sample_rows=1), pool.decoder, meta_decode, mode="decode",
                 runtime=None, vocabulary_runtime=None, coordinator=None,
                 session=session, name="decode1", workspace=arena,
+                memory_capacity=pool.memory_capacity,
             )
             decode_batch = PreparedBatch(inputs, requests, meta_decode, mode="decode", shard=weights.shard, pool=pool)
             decode_op = PreparedGeneration(
@@ -2420,23 +2422,21 @@ def test_graph_capture_scratch_poisoning_zero_alloc_and_speculative_b2_w4():
                 for idx, before_ring in before_rings.items():
                     after_ring = pool.decoder.layers[idx].loop.cache
                     # Null slot 0 and idle slots 3..5 remain bit-exact untouched.
-                    assert torch.equal(after_ring[:2], before_ring[:2]), f"layer {idx} null SWA ring mutated"
-                    assert torch.equal(after_ring[6:], before_ring[6:]), f"layer {idx} idle SWA rings mutated"
-                    before_flat = before_ring.view(-1, LATENT_RECORD_BYTES)
-                    after_flat = after_ring.view(-1, LATENT_RECORD_BYTES)
+                    assert torch.equal(after_ring[:1], before_ring[:1]), f"layer {idx} null SWA ring mutated"
+                    assert torch.equal(after_ring[3:], before_ring[3:]), f"layer {idx} idle SWA rings mutated"
                     for req_idx in range(2):
                         state_slot = req_idx + 1
                         start_pos = int(before_consumed[req_idx].item())
                         em = int(emitted[req_idx])
                         lim = limits[req_idx]
                         for col in range(em):
-                            ring_pos = state_slot * 128 + ((start_pos + col) % LOOP_SWA_WINDOW)
-                            assert after_flat[ring_pos].count_nonzero() > 0, (
+                            ring_off = (start_pos + col) % LOOP_SWA_WINDOW
+                            assert after_ring[state_slot, ring_off].count_nonzero() > 0, (
                                 f"layer {idx} req {req_idx} accepted col {col} did not commit to SWA ring"
                             )
                         for col in range(em, lim):
-                            ring_pos = state_slot * 128 + ((start_pos + col) % LOOP_SWA_WINDOW)
-                            assert torch.equal(after_flat[ring_pos], before_flat[ring_pos]), (
+                            ring_off = (start_pos + col) % LOOP_SWA_WINDOW
+                            assert torch.equal(after_ring[state_slot, ring_off], before_ring[state_slot, ring_off]), (
                                 f"layer {idx} req {req_idx} rejected candidate col {col} corrupted live SWA ring"
                             )
 
@@ -2470,26 +2470,26 @@ def test_graph_capture_scratch_poisoning_zero_alloc_and_speculative_b2_w4():
 
 @torch.no_grad()
 def test_maintenance_init_snapshot_two_way_restore_and_fault_rejection():
-    """PreparedMaintenance transfers cycle-1 SWA=128 rings and partial pages atomically."""
+    """PreparedMaintenance transfers cycle-1 SWA=128 rings and partial pages across dynamic STATE_ROWS growth."""
     device = torch.device("cuda:0")
     config = _make_glm54_config()
     blocks = 4
     pages = 16
-    # Use 8 SWA slots inside a 10-row backing pool so out-of-range SWA slot faults are testable too.
-    slots = 10
-    swa_slots = 8
+    # Allocate 64 total rows in state_pool, capture graphs with initial memory_capacity[0]=8,
+    # then grow memory_capacity[0] to 48 to simulate Helios dynamic STATE_ROWS expansion at load time.
+    slots = 64
     pool = ContinuationPool.allocate(
         config,
         slots=slots,
         pages=pages,
         device=device,
         mtp=True,
-        swa_pages=swa_slots * 2,
         paged_swa=False,
     )
+    pool.memory_capacity[0] = 8
     requests = DeviceRequestState.allocate(device, vocab_size=VOCABULARY, capacity=4)
     inputs = BatchInputs.allocate(1, blocks, device, capacity=4)
-    inputs.request_state_rows[:, 0].copy_(torch.tensor([6, 3, 4, 5], dtype=torch.int64, device=device))
+    inputs.request_state_rows[:, 0].copy_(torch.tensor([40, 41, 42, 43], dtype=torch.int64, device=device))
     draft_tables = torch.tensor(
         [
             [0, 1, 2, 3],
@@ -2541,6 +2541,9 @@ def test_maintenance_init_snapshot_two_way_restore_and_fault_rejection():
                 graphs[mode] = g
             session.freeze()
 
+            # Simulate Helios dynamically growing STATE_ROWS from 8 to 48 after graph capture.
+            pool.memory_capacity[0] = 48
+
             def _replay(mode: str) -> None:
                 torch.cuda.synchronize(device)
                 before = torch.cuda.memory_stats(device)
@@ -2570,28 +2573,28 @@ def test_maintenance_init_snapshot_two_way_restore_and_fault_rejection():
                 )
             )
 
-            # 1. Init request slot 0 (state_row=6): clears backing row and cycle-1 SWA rings.
-            pool.backing[6].fill_(0xAB)
+            # 1. Init request slot 0 (dynamically grown state_row=40): clears backing row including SWA rings.
+            pool.backing[40].fill_(0xAB)
             for idx in (2, 3):
-                pool.decoder.layers[idx].loop.cache[6 * 2 : 6 * 2 + 2].fill_(0xCD)
+                assert pool.decoder.layers[idx].loop.cache[40].count_nonzero() > 0
             admission.admission_count.fill_(1)
             admission.stage(0, 0, RequestAdmission(generation=1, seed=13, max_new_tokens=16), [5, 7, 9])
-            _set_cmd(0, -1, 6, 0, op=1)
+            _set_cmd(0, -1, 40, 0, op=1)
             _replay("init")
             assert not commands.errors.count_nonzero()
             assert requests.generation[0].item() == 1
-            assert not pool.backing[6].count_nonzero()
+            assert not pool.backing[40].count_nonzero()
             for idx in (2, 3):
-                assert not pool.decoder.layers[idx].loop.cache[6 * 2 : 6 * 2 + 2].count_nonzero()
+                assert not pool.decoder.layers[idx].loop.cache[40].count_nonzero()
 
-            # 2. Populate live slot 0 (state_row=6) at non-page-aligned endpoint 135 (page 2, offset 7, > SWA=128).
+            # 2. Populate live slot 0 (state_row=40) at non-page-aligned endpoint 135 (page 2, offset 7, > SWA=128).
             endpoint = 135
             requests.consumed_tokens[0] = endpoint
-            pool.consumed_tokens[6] = endpoint
-            pool.mrope_delta[6] = 17
+            pool.consumed_tokens[40] = endpoint
+            pool.mrope_delta[40] = 17
             gen_state = torch.Generator(device=device).manual_seed(5450)
-            pool.last_hidden[6].copy_(torch.randn((HIDDEN_SIZE,), generator=gen_state, device=device, dtype=torch.bfloat16))
-            expected_last_hidden = pool.last_hidden[6].clone()
+            pool.last_hidden[40].copy_(torch.randn((HIDDEN_SIZE,), generator=gen_state, device=device, dtype=torch.bfloat16))
+            expected_last_hidden = pool.last_hidden[40].clone()
 
             # Distinct random bytes in partial page 2 (full MLA + full indexers), draft pages 1 & 2, and SWA rings.
             expected_partial: dict[str, torch.Tensor] = {}
@@ -2610,28 +2613,28 @@ def test_maintenance_init_snapshot_two_way_restore_and_fault_rejection():
                 expected_draft[name] = (d1, d2)
             expected_rings: dict[int, torch.Tensor] = {}
             for idx in (2, 3):
-                ring = torch.randint(1, 250, (2, PAGE_RECORDS, LATENT_RECORD_BYTES), generator=gen_state, device=device, dtype=torch.uint8)
-                pool.decoder.layers[idx].loop.cache[6 * 2 : 6 * 2 + 2].copy_(ring)
+                ring = torch.randint(1, 250, (LOOP_SWA_WINDOW, LATENT_RECORD_BYTES), generator=gen_state, device=device, dtype=torch.uint8)
+                pool.decoder.layers[idx].loop.cache[40].copy_(ring)
                 expected_rings[idx] = ring
 
-            # 3. Snapshot live slot 6 -> immutable snapshot slot 2.
+            # 3. Snapshot live slot 40 -> immutable snapshot slot 45 (both past initial capacity 8).
             inputs.row_slot_ids[0] = 0
             inputs.row_generations[0] = 1
             inputs.live_rows.fill_(1)
-            _set_cmd(0, 6, 2, endpoint, op=0)
+            _set_cmd(0, 40, 45, endpoint, op=0)
             _replay("snapshot")
             assert not commands.errors.count_nonzero()
             assert records[0, 0, 2].item() == endpoint and records[0, 0, 5].item() == 1
-            immutable_snapshot = pool.backing[2].clone()
+            immutable_snapshot = pool.backing[45].clone()
 
-            # 4. Two-way branch restore from snapshot slot 2 into branch A (slot 1, state 3) and branch B (slot 2, state 4).
+            # 4. Two-way branch restore from snapshot slot 45 into branch A (slot 1, state 41) and branch B (slot 2, state 42).
             for branch_slot, state_row, seed, page_id, draft_ids in (
-                (1, 3, 101, 4, (4, 5)),
-                (2, 4, 202, 6, (7, 8)),
+                (1, 41, 101, 4, (4, 5)),
+                (2, 42, 202, 6, (7, 8)),
             ):
                 admission.admission_count.fill_(1)
                 admission.stage(0, branch_slot, RequestAdmission(generation=1, seed=seed, max_new_tokens=16), [11] * endpoint)
-                _set_cmd(branch_slot, 2, state_row, endpoint, op=0)
+                _set_cmd(branch_slot, 45, state_row, endpoint, op=0)
                 _replay("restore")
                 assert not commands.errors.count_nonzero()
                 assert requests.consumed_tokens[branch_slot].item() == endpoint
@@ -2640,7 +2643,7 @@ def test_maintenance_init_snapshot_two_way_restore_and_fault_rejection():
                 assert pool.mrope_delta[state_row].item() == 17
                 assert torch.equal(pool.last_hidden[state_row], expected_last_hidden)
                 for idx in (2, 3):
-                    restored_ring = pool.decoder.layers[idx].loop.cache[state_row * 2 : state_row * 2 + 2]
+                    restored_ring = pool.decoder.layers[idx].loop.cache[state_row]
                     assert torch.equal(restored_ring, expected_rings[idx]), (
                         f"branch {branch_slot} layer {idx} cycle-1 SWA ring restore mismatch"
                     )
@@ -2656,36 +2659,36 @@ def test_maintenance_init_snapshot_two_way_restore_and_fault_rejection():
                         f"branch {branch_slot} draft current page {name} mismatch"
                     )
 
-            # Mutating branch A's SWA ring does not affect branch B or snapshot slot 2.
-            pool.decoder.layers[2].loop.cache[3 * 2 : 3 * 2 + 2].fill_(0xEE)
-            assert torch.equal(pool.decoder.layers[2].loop.cache[4 * 2 : 4 * 2 + 2], expected_rings[2])
-            assert torch.equal(pool.backing[2], immutable_snapshot)
+            # Mutating branch A's SWA ring does not affect branch B or snapshot slot 45.
+            pool.decoder.layers[2].loop.cache[41].fill_(0xEE)
+            assert torch.equal(pool.decoder.layers[2].loop.cache[42], expected_rings[2])
+            assert torch.equal(pool.backing[45], immutable_snapshot)
 
             # 5. Fault rejection: every faulted transition leaves all state, partial pages, and SWA rings untouched.
-            for fault in ("epoch", "endpoint", "page", "admission", "swa_slot_oob"):
+            for fault in ("epoch", "endpoint", "page", "admission", "state_row_oob"):
                 admission.admission_count.fill_(1)
                 admission.stage(0, 3, RequestAdmission(generation=1, seed=303, max_new_tokens=16), [11] * endpoint)
                 inputs.row_slot_ids[0] = 0
                 inputs.row_generations[0] = 1
                 mode = "snapshot" if fault == "epoch" else "restore"
                 if mode == "snapshot":
-                    _set_cmd(0, 6, 7, endpoint, op=0)
+                    _set_cmd(0, 40, 46, endpoint, op=0)
                 else:
-                    _set_cmd(3, 2, 5, endpoint, op=0)
+                    _set_cmd(3, 45, 43, endpoint, op=0)
 
                 saved_state_row_3 = int(inputs.request_state_rows[3, 0].item())
                 if fault == "epoch":
                     requests.generation[0] = 2
                 elif fault == "endpoint":
-                    pool.consumed_tokens[2] = endpoint + 1
+                    pool.consumed_tokens[45] = endpoint + 1
                 elif fault == "page":
                     inputs.page_tables[3, 2] = -1
                 elif fault == "admission":
                     admission.admission_parameters[0, 0] = -1
-                elif fault == "swa_slot_oob":
-                    # Row 9 is within pool.backing (10 rows) but outside swa_slots (8).
-                    inputs.request_state_rows[3, 0] = 9
-                    _set_cmd(3, 2, 9, endpoint, op=0)
+                elif fault == "state_row_oob":
+                    # Row 50 is within backing allocation (64 rows) but outside live memory_capacity[0] (48).
+                    inputs.request_state_rows[3, 0] = 50
+                    _set_cmd(3, 45, 50, endpoint, op=0)
 
                 before_backing = pool.backing.clone()
                 before_partials = {n: p.clone() for n, p in pool.partial_pages()}
@@ -2713,10 +2716,244 @@ def test_maintenance_init_snapshot_two_way_restore_and_fault_rejection():
 
                 # Restore faulted precondition before the next fault case.
                 requests.generation[0] = 1
-                pool.consumed_tokens[2] = endpoint
+                pool.consumed_tokens[45] = endpoint
                 inputs.page_tables[3, 2] = 8
                 inputs.request_state_rows[3, 0] = saved_state_row_3
-            assert torch.equal(pool.backing[2], immutable_snapshot)
+            assert torch.equal(pool.backing[45], immutable_snapshot)
+        finally:
+            for g in graphs.values():
+                g.reset()
+
+
+@torch.no_grad()
+def test_dynamic_state_rows_growth_ring_swa_prefill_decode_and_speculative():
+    """Captured ring-SWA prefill, decode, and speculative graphs work at high state slots after STATE_ROWS grows."""
+    device = torch.device("cuda:0")
+    config = _make_glm54_config()
+    weights, _ = _get_cached_bundle(
+        config=config,
+        device=device,
+        base_seed=5420,
+        online_mxfp8=True,
+        host_embedding=True,
+        include_mtp=True,
+        quantize_draft=True,
+    )
+
+    prefill_cap = 160
+    blocks = 8
+    pages = 16
+    pool = ContinuationPool.allocate(config, slots=64, pages=pages, device=device, mtp=True, paged_swa=False)
+    # Capture graphs while memory_capacity[0] reflects a small initial preparation budget (6 rows).
+    pool.memory_capacity[0] = 6
+    requests = DeviceRequestState.allocate(device, vocab_size=VOCABULARY, capacity=4)
+    inputs = BatchInputs.allocate(prefill_cap, blocks, device, capacity=4)
+    records = torch.zeros((2, 4, 32), dtype=torch.int64, device=device)
+    frame = torch.zeros(1, dtype=torch.int32, device=device)
+    sequence = torch.ones(1, dtype=torch.int64, device=device)
+    completion = completion_outputs(records)
+
+    arena = ScratchArena(device)
+    graphs: dict[str, torch.cuda.CUDAGraph] = {}
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="glm54-synthetic-dynamic-state-rows",
+        workload_schema="glm54-dynamic-state-rows-v1",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        try:
+            session.register_scratch(arena)
+            prefill_scratch = DecoderScratch.allocate(prefill_cap, blocks, "prefill", device, shard=weights.shard, sample_rows=1)
+            decode_scratch = DecoderScratch.allocate(4, blocks, "decode", device, shard=weights.shard, sample_rows=4)
+            spec_prep = SpeculativePreparation(
+                weights, pool, requests, inputs, decode_scratch, prefill_scratch,
+                session=session, workspace=arena, completion=completion,
+                frame=frame, sequence=sequence,
+                runtime=None, vocabulary_runtime=None, coordinator=None,
+                prefill_tokens=prefill_cap, decode_tokens=4,
+            )
+
+            meta_prefill = DecoderMetadata.allocate(prefill_cap, 1, blocks, device, samples=1, swa_blocks=1)
+            prefill_decoder = PreparedGlm54Stack(
+                weights, prefill_scratch, pool.decoder, meta_prefill, mode="prefill",
+                runtime=None, vocabulary_runtime=None, coordinator=None,
+                session=session, name="dyn_prefill", workspace=arena,
+                feedback=torch.empty((prefill_cap, HIDDEN_SIZE), dtype=torch.bfloat16, device=device),
+                memory_capacity=pool.memory_capacity,
+            )
+            prefill_batch = PreparedBatch(inputs, requests, meta_prefill, mode="prefill", shard=weights.shard, pool=pool)
+            prefill_gen = PreparedGeneration(
+                prefill_decoder, prefill_batch, completion, frame, sequence,
+                pool=pool, runtime=None, coordinator=None, session=session, name="dyn_prefill.gen",
+            )
+            prefill_op = PreparedPrefill(spec_prep, prefill_gen, "dyn_prefill")
+
+            meta_decode = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=1)
+            decode_decoder = PreparedGlm54Stack(
+                weights, decode_scratch.rows(1, "decode", sample_rows=1), pool.decoder, meta_decode, mode="decode",
+                runtime=None, vocabulary_runtime=None, coordinator=None,
+                session=session, name="dyn_decode", workspace=arena,
+                memory_capacity=pool.memory_capacity,
+            )
+            decode_batch = PreparedBatch(inputs, requests, meta_decode, mode="decode", shard=weights.shard, pool=pool)
+            decode_op = PreparedGeneration(
+                decode_decoder, decode_batch, completion, frame, sequence,
+                pool=pool, runtime=None, coordinator=None, session=session, name="dyn_decode.gen",
+            )
+
+            spec_op = PreparedSpeculativeDecode(spec_prep, batch=1, width=4, name="dyn_spec1x4")
+            spec_op.prepare()
+            spec_prep.release_examples()
+
+            session.tune()
+            arena.release_preparation()
+
+            readback_decode_l = torch.empty((1, VOCABULARY), dtype=torch.bfloat16, device=device)
+
+            def _decode_fn():
+                out = decode_op.forward()
+                readback_decode_l.copy_(out.logits)
+
+            compiled = {
+                "prefill": compile_forward(prefill_op),
+                "decode": compile_forward(_decode_fn),
+                "spec": compile_forward(spec_op),
+            }
+            stream = torch.cuda.Stream(device=device)
+            for name, fn in compiled.items():
+                fn()
+                torch.cuda.synchronize(device)
+                stream.wait_stream(torch.cuda.current_stream(device))
+                g = torch.cuda.CUDAGraph()
+                with session.capture(), torch.cuda.graph(g, stream=stream):
+                    fn()
+                torch.cuda.synchronize(device)
+                graphs[name] = g
+            session.freeze()
+
+            # Simulate Helios dynamically growing STATE_ROWS from 6 to 48 at load time.
+            pool.memory_capacity[0] = 48
+            pool.clear_for_preparation()
+
+            prompt = torch.randint(
+                10, VOCABULARY - 10, (135,),
+                generator=torch.Generator(device="cpu").manual_seed(6401),
+                dtype=torch.int64,
+            ).tolist()
+            page_table = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7], dtype=torch.int32, device=device)
+            draft_table = torch.tensor([8, 9, 10, 11, 12, 13, 14, 15], dtype=torch.int32, device=device)
+
+            def _run_at_state_slot(state_slot: int) -> tuple[torch.Tensor, int, torch.Tensor]:
+                pool.clear_for_preparation()
+                requests.generation.zero_()
+                requests.status.zero_()
+                requests.error_code.zero_()
+                requests.consumed_tokens.zero_()
+                requests.generated_tokens.zero_()
+                requests.pending_token.fill_(-1)
+                requests.histogram.zero_()
+                requests.rng_counter.zero_()
+                spec_prep.draft_generation.zero_()
+                spec_prep.draft_offset.zero_()
+                spec_prep.rng.generation.zero_()
+                spec_prep.rng.target_offset.zero_()
+                records.zero_()
+                frame.zero_()
+                sequence.fill_(1)
+
+                inputs.request_state_rows.zero_()
+                inputs.request_state_rows[0, 0] = state_slot
+                inputs.page_tables.fill_(-1)
+                inputs.page_tables[0].copy_(page_table)
+                spec_prep.draft_tables.fill_(-1)
+                spec_prep.draft_tables[0].copy_(draft_table)
+
+                requests.admit(0, RequestAdmission(generation=1, seed=77, temperature=1.0, top_k=1, max_new_tokens=32), prompt)
+                inputs.row_slot_ids.fill_(-1)
+                inputs.row_slot_ids[0] = 0
+                inputs.row_generations[0] = 1
+                inputs.live_rows.fill_(1)
+                inputs.sample_enabled[0] = 1
+                inputs.query_lengths.zero_()
+                inputs.query_lengths[0] = len(prompt)
+                inputs.token_ids.zero_()
+                inputs.token_ids[: len(prompt)].copy_(torch.tensor(prompt, dtype=torch.int64, device=device))
+
+                graphs["prefill"].replay()
+                torch.cuda.synchronize(device)
+                assert requests.status[0].item() == 1
+                assert requests.consumed_tokens[0].item() == len(prompt)
+
+                # Decode directly against strided state_pool[state_slot] ring.
+                sequence.add_(1)
+                graphs["decode"].replay()
+                torch.cuda.synchronize(device)
+                assert requests.status[0].item() == 1
+                assert requests.consumed_tokens[0].item() == len(prompt) + 1
+                decode_logits = readback_decode_l.clone()
+                decode_hidden = pool.last_hidden[state_slot].clone()
+                assert torch.isfinite(decode_logits).all() and torch.isfinite(decode_hidden).all()
+
+                # Pin the next pending token before speculative verification so near-tied synthetic
+                # argmax flips across W4A16 MoE atomicAdd runs do not feed different inputs into spec.
+                requests.pending_token[0] = 1234
+                sequence.add_(1)
+                inputs.query_lengths[0] = 4
+                graphs["spec"].replay()
+                torch.cuda.synchronize(device)
+                assert requests.status[0].item() == 1
+                after_spec = int(requests.consumed_tokens[0].item())
+                assert after_spec >= len(prompt) + 2
+
+                # Verify ring data lives exclusively at state_slot (neighbors untouched).
+                rings: dict[int, torch.Tensor] = {}
+                for loop_idx in (2, 3):
+                    ring = pool.decoder.layers[loop_idx].loop.cache
+                    assert ring[state_slot].count_nonzero() > 0
+                    assert not ring[state_slot - 1].count_nonzero()
+                    assert not ring[state_slot + 1].count_nonzero()
+                    rings[loop_idx] = ring[state_slot].clone()
+                return decode_logits, decode_hidden, after_spec, pool.last_hidden[state_slot].clone(), rings
+
+            low_a_logits, low_a_dec_h, low_a_consumed, low_a_spec_h, low_a_rings = _run_at_state_slot(2)
+            low_b_logits, low_b_dec_h, _, low_b_spec_h, _ = _run_at_state_slot(2)
+            high_logits, high_dec_h, high_consumed, high_spec_h, high_rings = _run_at_state_slot(42)
+
+            for label, ref_a, ref_b, actual in (
+                ("decode_logits", low_a_logits, low_b_logits, high_logits),
+                ("decode_hidden", low_a_dec_h, low_b_dec_h, high_dec_h),
+                ("spec_hidden", low_a_spec_h, low_b_spec_h, high_spec_h),
+            ):
+                repeat_diff = (ref_a.float() - ref_b.float()).abs().max().item()
+                high_diff = (ref_a.float() - actual.float()).abs().max().item()
+                assert _cosine_similarity(actual, ref_a) >= 0.9998, f"{label}: high-slot cosine too low"
+                assert high_diff <= max(0.06, 4.0 * repeat_diff), (
+                    f"{label}: high-slot diff {high_diff:.5f} exceeded repeatability envelope {repeat_diff:.5f}"
+                )
+            assert high_consumed == low_a_consumed
+            for loop_idx in (2, 3):
+                deq_low = _dequantize_glm_nsa_records(low_a_rings[loop_idx])
+                deq_high = _dequantize_glm_nsa_records(high_rings[loop_idx])
+                assert _cosine_similarity(deq_high, deq_low) >= 0.9998, (
+                    f"layer {loop_idx} cycle-1 SWA ring at state_slot=42 diverged from state_slot=2"
+                )
+
+            # Verify out-of-bounds state_slot >= memory_capacity[0] (50 >= 48) is rejected cleanly.
+            pool.clear_for_preparation()
+            requests.generation.zero_()
+            requests.status.zero_()
+            requests.error_code.zero_()
+            requests.consumed_tokens.zero_()
+            requests.pending_token.fill_(-1)
+            inputs.request_state_rows[0, 0] = 50
+            requests.admit(0, RequestAdmission(generation=1, seed=77, temperature=1.0, top_k=1, max_new_tokens=32), prompt)
+            inputs.query_lengths[0] = len(prompt)
+            inputs.token_ids[: len(prompt)].copy_(torch.tensor(prompt, dtype=torch.int64, device=device))
+            graphs["prefill"].replay()
+            torch.cuda.synchronize(device)
+            assert requests.error_code[0].item() == 32
+            assert not pool.backing[50].count_nonzero()
         finally:
             for g in graphs.values():
                 g.reset()
@@ -2765,8 +3002,8 @@ def _tp4_worker(rank: int, world: int, rendezvous: str, ref_path: str, base_seed
             autotune_effort="off",
         ) as session:
             session.register_scratch(arena)
-            meta_prefill = DecoderMetadata.allocate(seq_len, 1, blocks, device, samples=1, swa_blocks=2)
-            meta_decode = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=2)
+            meta_prefill = DecoderMetadata.allocate(seq_len, 1, blocks, device, samples=1, swa_blocks=1)
+            meta_decode = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=1)
             scratch_prefill = DecoderScratch.allocate(seq_len, blocks, "prefill", device, shard=shard, sample_rows=1)
             scratch_decode = DecoderScratch.allocate(1, blocks, "decode", device, shard=shard, sample_rows=1)
 
@@ -2922,8 +3159,8 @@ def test_tp4_looped_stack_collective_parity(tmp_path: Path):
         autotune_effort="off",
     ) as session:
         session.register_scratch(arena)
-        meta_p = DecoderMetadata.allocate(seq_len, 1, blocks, device, samples=1, swa_blocks=2)
-        meta_d = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=2)
+        meta_p = DecoderMetadata.allocate(seq_len, 1, blocks, device, samples=1, swa_blocks=1)
+        meta_d = DecoderMetadata.allocate(1, 1, blocks, device, samples=1, swa_blocks=1)
         op_p = PreparedGlm54Stack(
             weights_tp1,
             DecoderScratch.allocate(seq_len, blocks, "prefill", device, shard=weights_tp1.shard, sample_rows=1),

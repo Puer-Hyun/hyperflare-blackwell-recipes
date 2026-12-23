@@ -11,7 +11,6 @@ from dataclasses import dataclass
 import torch
 
 from ignition.components.state import StateStorage
-from ignition.preparation.persistent import persistent_zeros
 
 from .contract import mla_history_regions
 from .indexer import IndexState
@@ -38,14 +37,12 @@ def page_bytes(
     page_tokens: int = DEFAULT_PAGE_TOKENS,
     mtp: bool = False,
     paged_swa: bool = False,
-    context_ranks: int = 1,
 ) -> int:
     """Return per-rank KV-page byte footprint of one logical ``page_tokens`` page."""
     text = _resolve_text_config(config)
     blocks_per_page, _, _ = resolve_page_geometry(
         page_tokens,
         loop_swa_window=text.loop_swa_window,
-        context_ranks=context_ranks,
     )
     latent_planes = text.num_hidden_layers
     if paged_swa:
@@ -61,18 +58,10 @@ def page_bytes(
 
 def swa_slot_bytes(
     config: Glm54Config | Glm54TextConfig | None = None,
-    *,
-    page_tokens: int = DEFAULT_PAGE_TOKENS,
-    context_ranks: int = 1,
 ) -> int:
-    """Return fixed per-slot byte footprint of the 28 cycle-1 SWA=128 ring banks."""
+    """Return per-continuation-row byte footprint of the 28 cycle-1 SWA=128 ring banks."""
     text = _resolve_text_config(config)
-    _, _, swa_blocks_per_slot = resolve_page_geometry(
-        page_tokens,
-        loop_swa_window=text.loop_swa_window,
-        context_ranks=context_ranks,
-    )
-    return text.loop_layers * swa_blocks_per_slot * PAGE_RECORDS * LATENT_RECORD_BYTES
+    return text.loop_layers * text.loop_swa_window * LATENT_RECORD_BYTES
 
 
 @dataclass(frozen=True)
@@ -80,9 +69,14 @@ class ContinuationPool(StateStorage):
     """Per-rank continuation rows paired with full-MLA, cycle-1 SWA, full-indexer, and MTP caches.
 
     Allocates:
-      - 78 full-context MLA ``(pages * blocks_per_page, 64, 656)`` uint8 banks.
-      - 28 cycle-1 ``SWA=128`` ``(swa_pages * blocks_per_page, 64, 656)`` uint8
-        banks for physical loop layers 26..53.
+      - 78 full-context MLA ``(pages * blocks_per_page, 64, 656)`` uint8 banks in ``KV_PAGES``.
+      - 28 cycle-1 ``SWA=128`` banks for physical loop layers 26..53:
+        - In ring mode (``paged_swa=False``), strided ``(max_state_rows, 128, 656)``
+          views directly into ``state_pool`` (stride ``(layout.row_bytes, 656, 1)``),
+          scaling automatically with Helios dynamic ``STATE_ROWS`` growth and
+          snapshotted/restored natively by ``PreparedStateTransfer``.
+        - In paged mode (``paged_swa=True``), ``(pages * blocks_per_page, 64, 656)``
+          uint8 planes inside ``KV_PAGES``.
       - 21 full-indexer ``(pages * blocks_per_page, 64, 132)`` uint8 banks for
         the full-indexer layers only (pinned on device under ``KV_PAGES``).
       - Optional MTP layer-78 latent ``(pages * blocks_per_page, 64, 656)`` and
@@ -110,20 +104,19 @@ class ContinuationPool(StateStorage):
         *,
         page_tokens: int = DEFAULT_PAGE_TOKENS,
         mtp: bool = False,
-        swa_pages: int | None = None,
         paged_swa: bool = False,
         storage=None,
         maximum_pages: int | None = None,
         maximum_rows: int | None = None,
         backed_slots: int | None = None,
-        context_ranks: int = 1,
         virtual=None,
     ) -> ContinuationPool:
         """Allocate continuation rows and all GLM-5.4 KV/index/SWA cache banks.
 
-        ``storage`` places continuation rows, ``KV_PAGES`` planes, and fixed SWA
-        ring banks into a Helios core storage arena. ``virtual`` places only
-        ``KV_PAGES`` planes into an in-process virtual storage arena.
+        ``storage`` places continuation rows (including ring-mode cycle-1 SWA
+        banks) and ``KV_PAGES`` planes into a Helios core storage arena.
+        ``virtual`` places only ``KV_PAGES`` planes into an in-process virtual
+        storage arena.
         """
         text = _resolve_text_config(config)
         if type(pages) is not int or pages <= 0:
@@ -131,18 +124,8 @@ class ContinuationPool(StateStorage):
         blocks_per_page, swa_pages_per_slot, _ = resolve_page_geometry(
             page_tokens,
             loop_swa_window=text.loop_swa_window,
-            context_ranks=context_ranks,
         )
-        if paged_swa:
-            resolved_swa_pages = pages if swa_pages is None else swa_pages
-            if resolved_swa_pages != pages:
-                raise ValueError("paged SWA requires swa_pages to match full-bank pages")
-            ring_capacity = 0
-        else:
-            resolved_swa_pages = slots * swa_pages_per_slot if swa_pages is None else swa_pages
-            if type(resolved_swa_pages) is not int or resolved_swa_pages <= 0:
-                raise ValueError(f"GLM-5.4 SWA bank requires positive swa_pages, got {resolved_swa_pages!r}")
-            ring_capacity = text.loop_swa_window
+        ring_capacity = 0 if paged_swa else text.loop_swa_window
 
         core_storage = storage
         layout = continuation_layout(
@@ -150,7 +133,6 @@ class ContinuationPool(StateStorage):
             page_tokens=page_tokens,
             mtp=mtp,
             paged_swa=paged_swa,
-            context_ranks=context_ranks,
         )
         state_storage = StateStorage.allocate(
             layout,
@@ -175,6 +157,14 @@ class ContinuationPool(StateStorage):
                 nbytes=region.maximum * layout.row_bytes,
             )
 
+        def reserved_view(name: str) -> torch.Tensor:
+            region = layout.region(name)
+            return (
+                reserved_backing[:, region.offset : region.offset + region.nbytes]
+                .view(region.dtype)
+                .view(reserved_backing.shape[0], *region.shape)
+            )
+
         page_storage = core_storage if core_storage is not None else virtual
         maximum = pages if page_storage is None else maximum_pages
         if type(maximum) is not int or maximum < pages:
@@ -193,11 +183,6 @@ class ContinuationPool(StateStorage):
                 pin_in_device=pin_in_device,
             )
 
-        def swa_tensor(shape: tuple[int, ...]) -> torch.Tensor:
-            if core_storage is not None:
-                return persistent_zeros((resolved_swa_pages, *shape), dtype=torch.uint8, device=device)
-            return torch.zeros((resolved_swa_pages, *shape), dtype=torch.uint8, device=device)
-
         latent_page_shape = (blocks_per_page, PAGE_RECORDS, LATENT_RECORD_BYTES)
         index_page_shape = (blocks_per_page, PAGE_RECORDS, INDEX_RECORD_BYTES)
         layers: list[MLAState] = []
@@ -214,23 +199,23 @@ class ContinuationPool(StateStorage):
             )
             loop_state = None
             if text.loop_start_layer <= index < text.loop_end_layer:
-                loop_raw = (
-                    page_tensor(f"kv-{index}-loop1-latent", latent_page_shape)
-                    if paged_swa
-                    else swa_tensor(latent_page_shape)
-                )
+                if paged_swa:
+                    loop_cache = page_tensor(f"kv-{index}-loop1-latent", latent_page_shape).view(
+                        -1, PAGE_RECORDS, LATENT_RECORD_BYTES
+                    )
+                    loop_pages_per_slot = swa_pages_per_slot
+                else:
+                    # Strided view directly over state_pool's reserved STATE_ROWS extent:
+                    # shape (max_state_rows, 128, 656), stride (layout.row_bytes, 656, 1).
+                    loop_cache = reserved_view(f"layer{index}.loop1.latent")
+                    loop_pages_per_slot = 1
                 loop_state = LoopMLAState(
-                    cache=loop_raw.view(-1, PAGE_RECORDS, LATENT_RECORD_BYTES),
+                    cache=loop_cache,
                     window_tokens=text.loop_swa_window,
-                    pages_per_slot=swa_pages_per_slot,
+                    pages_per_slot=loop_pages_per_slot,
                     ring_capacity=ring_capacity,
                 )
-            peers = (
-                torch.full((context_ranks,), cache.data_ptr(), dtype=torch.int64, device=device)
-                if context_ranks > 1
-                else None
-            )
-            layers.append(MLAState(cache=cache, index=idx_state, loop=loop_state, peers=peers))
+            layers.append(MLAState(cache=cache, index=idx_state, loop=loop_state))
 
         draft = None
         if mtp:
@@ -244,7 +229,6 @@ class ContinuationPool(StateStorage):
                     )
                 ),
                 loop=None,
-                peers=None,
             )
 
         state_storage.memory_capacity[1] = pages
@@ -264,7 +248,7 @@ class ContinuationPool(StateStorage):
             page_tokens=page_tokens,
             blocks_per_page=blocks_per_page,
             paged_swa=bool(paged_swa),
-            swa_pages_per_slot=swa_pages_per_slot,
+            swa_pages_per_slot=swa_pages_per_slot if paged_swa else 1,
             draft=draft,
             reserved_backing=reserved_backing,
         )
@@ -288,36 +272,21 @@ class ContinuationPool(StateStorage):
             raise ValueError(f"GLM-5.4 layer {index} is outside the cycle-1 SWA loop range")
         return state
 
-    def share_pages(self, storage, group) -> None:
-        """Bind peer full-context MLA cache addresses after dynamic prefix allocation."""
-        regions = {region.address: region for region in storage.dynamic_regions}
-        addresses = storage.peer_storage.share_regions(
-            group, [regions[layer.cache.data_ptr()] for layer in self.decoder.layers]
-        )
-        for layer, pointers in zip(self.decoder.layers, addresses, strict=True):
-            layer.peers.copy_(torch.tensor(pointers, dtype=torch.int64, device=self.backing.device))
-
     def replace_pages(
         self,
         pages: int,
         *,
-        swa_pages: int | None = None,
         metadata_mode=None,
-        ranks: int = 1,
-        share=None,
     ):
-        """Replace physical KV/index (and optional SWA) page allocations in place.
+        """Replace physical KV/index (and paged SWA) page allocations in place.
 
         Holders of ``MLAState``, ``LoopMLAState``, and ``IndexState`` observe the
         updated tensors immediately; operators that bound prior caches must call
-        ``rebind_cache`` / ``rebind_pages`` before CUDA graph capture.
+        ``rebind_cache`` / ``rebind_pages`` before CUDA graph capture. Ring-mode
+        ``LoopMLAState.cache`` views live inside ``state_pool`` and remain bound.
         """
         if type(pages) is not int or pages <= 0:
             raise ValueError(f"GLM-5.4 continuation pool requires positive page capacity, got {pages!r}")
-        if swa_pages is not None and (type(swa_pages) is not int or swa_pages <= 0):
-            raise ValueError(f"GLM-5.4 swa_pages must be a positive integer, got {swa_pages!r}")
-        if self.paged_swa and swa_pages is not None and swa_pages != pages:
-            raise ValueError("paged SWA requires swa_pages to match full-bank pages")
         device = self.backing.device
         blocks_per_page = self.blocks_per_page
 
@@ -328,48 +297,30 @@ class ContinuationPool(StateStorage):
                 return deferred_tensor(shape, dtype=dtype, device=device, mode=metadata_mode)
             return torch.zeros(shape, dtype=dtype, device=device)
 
-        shared = []
         full_blocks = pages * blocks_per_page
-        target_swa_pages = pages if self.paged_swa else swa_pages
         for state in (*self.decoder.layers, *((self.draft,) if self.draft is not None else ())):
             object.__setattr__(state, "cache", None)
             if state.index is not None:
                 object.__setattr__(state.index, "cache", None)
-            if state.loop is not None and target_swa_pages is not None:
+            if self.paged_swa and state.loop is not None:
                 object.__setattr__(state.loop, "cache", None)
 
             latent_shape = (full_blocks, PAGE_RECORDS, LATENT_RECORD_BYTES)
-            peers = None
-            if ranks > 1 and state is not self.draft and metadata_mode is None and share is not None:
-                pool = share(full_blocks * PAGE_RECORDS * LATENT_RECORD_BYTES)
-                shared.append(pool)
-                cache, peers = pool.tensor.view(latent_shape), pool.addresses
-            else:
-                cache = empty(latent_shape)
-                if ranks > 1 and state is not self.draft:
-                    peers = empty((ranks,), torch.int64)
-                    if metadata_mode is None:
-                        peers.fill_(cache.data_ptr())
-            object.__setattr__(state, "cache", cache)
-            object.__setattr__(state, "peers", peers)
+            object.__setattr__(state, "cache", empty(latent_shape))
             if state.index is not None:
                 object.__setattr__(
                     state.index,
                     "cache",
                     empty((full_blocks, PAGE_RECORDS, INDEX_RECORD_BYTES)),
                 )
-            if state.loop is not None and target_swa_pages is not None:
-                object.__setattr__(
-                    state.loop,
-                    "cache",
-                    empty((target_swa_pages * blocks_per_page, PAGE_RECORDS, LATENT_RECORD_BYTES)),
-                )
+            if self.paged_swa and state.loop is not None:
+                object.__setattr__(state.loop, "cache", empty(latent_shape))
         if metadata_mode is None:
             self.memory_capacity[1] = pages
-        return shared
+        return []
 
     def clear_for_preparation(self) -> None:
-        """Zero backed continuation rows and active KV/index/SWA cache pages."""
+        """Zero backed continuation rows (including ring SWA) and active KV/index/paged-SWA pages."""
         backed_rows = int(self.memory_capacity[0].item())
         self.backing[:backed_rows].zero_()
         active_blocks = int(self.memory_capacity[1].item()) * self.blocks_per_page
@@ -377,11 +328,8 @@ class ContinuationPool(StateStorage):
             layer.cache[:active_blocks].zero_()
             if layer.index is not None:
                 layer.index.cache[:active_blocks].zero_()
-            if layer.loop is not None:
-                if self.paged_swa:
-                    layer.loop.cache[:active_blocks].zero_()
-                else:
-                    layer.loop.cache.zero_()
+            if self.paged_swa and layer.loop is not None:
+                layer.loop.cache[:active_blocks].zero_()
 
     def partial_pages(self):
         """Pair each paged continuation region with its live ``[pages, page_bytes]`` uint8 plane."""
@@ -406,9 +354,8 @@ class ContinuationPool(StateStorage):
         buffers: dict[str, torch.Tensor],
         *,
         replicated: bool,
-        context_ranks: int = 1,
     ) -> list[dict]:
-        """Register full-MLA, cycle-1 SWA, full-indexer, and MTP history regions via ``contract.py``."""
+        """Register full-MLA, paged cycle-1 SWA, full-indexer, and MTP history regions via ``contract.py``."""
         return mla_history_regions(
             buffers,
             self.decoder.layers,
@@ -418,7 +365,6 @@ class ContinuationPool(StateStorage):
             loop_start=self.decoder.loop_start,
             loop_swa_window=LOOP_SWA_WINDOW,
             paged_swa=self.paged_swa,
-            context_ranks=context_ranks,
         )
 
 

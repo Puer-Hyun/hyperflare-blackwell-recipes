@@ -51,10 +51,10 @@ def _resolve_text_config(config: Glm54Config | Glm54TextConfig) -> Glm54TextConf
     raise TypeError(f"expected Glm54Config or Glm54TextConfig, got {type(config).__name__}")
 
 
-def _chunk_swa_blocks(sequences: int, tokens: int, window_size: int) -> int:
-    """Return 64-record block count for transient cycle-1 ring-SWA chunk staging."""
+def _chunk_swa_blocks(sequences: int, tokens: int, window_size: int, block_size: int) -> int:
+    """Return ``block_size``-record block count for transient cycle-1 ring-SWA chunk staging."""
     slots = sequences * window_size + tokens
-    return (slots + PAGE_RECORDS - 1) // PAGE_RECORDS
+    return (slots + block_size - 1) // block_size
 
 
 @triton.jit(do_not_specialize=("num_seqs", "total_tokens", "window_size", "out_indices_stride"))
@@ -116,17 +116,17 @@ def _build_chunk_swa_slots_kernel(
     tl.store(out_lengths_ptr + t, count)
 
 
-@triton.jit(do_not_specialize=("total_tokens", "window_size", "slot_stride", "swa_slots"))
+@triton.jit(do_not_specialize=("total_tokens", "window_size", "ring_row_stride_u64"))
 def _stage_swa_prior_kernel(
     ring_cache_u64_ptr,
     chunk_cache_u64_ptr,
     positions_ptr,
     query_start_loc_ptr,
     state_slots_ptr,
+    memory_capacity_ptr,
     total_tokens,
     window_size,
-    slot_stride,
-    swa_slots,
+    ring_row_stride_u64,
     RECORD_U64: tl.constexpr,
     BLOCK_U64: tl.constexpr,
 ):
@@ -137,12 +137,13 @@ def _stage_swa_prior_kernel(
     q_end = tl.load(query_start_loc_ptr + req + 1).to(tl.int64)
     seq_len = q_end - q_start
     state_slot = tl.load(state_slots_ptr + req).to(tl.int64)
+    state_limit = tl.load(memory_capacity_ptr).to(tl.int64)
     if (
         (seq_len <= 0)
         | (q_start < 0)
         | (q_start >= total_tokens)
         | (state_slot <= 0)
-        | (state_slot >= swa_slots)
+        | (state_slot >= state_limit)
     ):
         return
 
@@ -153,26 +154,26 @@ def _stage_swa_prior_kernel(
 
     prior_start_pos = tl.maximum(start_pos - window_size, 0)
     p = prior_start_pos + j
-    src_slot = state_slot * slot_stride + (p % window_size)
+    src_base = state_slot * ring_row_stride_u64 + (p % window_size) * RECORD_U64
     dst_slot = req * window_size + j
     offs = tl.arange(0, BLOCK_U64)
     mask = offs < RECORD_U64
-    vals = tl.load(ring_cache_u64_ptr + src_slot * RECORD_U64 + offs, mask=mask, other=0)
+    vals = tl.load(ring_cache_u64_ptr + src_base + offs, mask=mask, other=0)
     tl.store(chunk_cache_u64_ptr + dst_slot * RECORD_U64 + offs, vals, mask=mask)
 
 
-@triton.jit(do_not_specialize=("num_seqs", "total_tokens", "window_size", "slot_stride", "swa_slots"))
+@triton.jit(do_not_specialize=("num_seqs", "total_tokens", "window_size", "ring_row_stride_u64"))
 def _commit_swa_ring_kernel(
     chunk_cache_u64_ptr,
     ring_cache_u64_ptr,
     positions_ptr,
     query_start_loc_ptr,
     state_slots_ptr,
+    memory_capacity_ptr,
     num_seqs,
     total_tokens,
     window_size,
-    slot_stride,
-    swa_slots,
+    ring_row_stride_u64,
     RECORD_U64: tl.constexpr,
     BLOCK_U64: tl.constexpr,
 ):
@@ -183,12 +184,13 @@ def _commit_swa_ring_kernel(
     q_end = tl.load(query_start_loc_ptr + req + 1).to(tl.int64)
     seq_len = q_end - q_start
     state_slot = tl.load(state_slots_ptr + req).to(tl.int64)
+    state_limit = tl.load(memory_capacity_ptr).to(tl.int64)
     if (
         (seq_len <= 0)
         | (q_start < 0)
         | (q_start >= total_tokens)
         | (state_slot <= 0)
-        | (state_slot >= swa_slots)
+        | (state_slot >= state_limit)
     ):
         return
 
@@ -202,14 +204,14 @@ def _commit_swa_ring_kernel(
     local_idx = (seq_len - commit_count) + j
     p = start_pos + local_idx
     src_slot = num_seqs * window_size + q_start + local_idx
-    dst_slot = state_slot * slot_stride + (p % window_size)
+    dst_base = state_slot * ring_row_stride_u64 + (p % window_size) * RECORD_U64
     offs = tl.arange(0, BLOCK_U64)
     mask = offs < RECORD_U64
     vals = tl.load(chunk_cache_u64_ptr + src_slot * RECORD_U64 + offs, mask=mask, other=0)
-    tl.store(ring_cache_u64_ptr + dst_slot * RECORD_U64 + offs, vals, mask=mask)
+    tl.store(ring_cache_u64_ptr + dst_base + offs, vals, mask=mask)
 
 
-@triton.jit(do_not_specialize=("total_tokens", "window_size", "slot_stride", "swa_slots"))
+@triton.jit(do_not_specialize=("total_tokens", "window_size", "ring_row_stride_u64"))
 def _commit_spec_swa_ring_kernel(
     records_u64_ptr,
     ring_cache_u64_ptr,
@@ -217,10 +219,10 @@ def _commit_spec_swa_ring_kernel(
     query_start_loc_ptr,
     state_slots_ptr,
     emitted_counts_ptr,
+    memory_capacity_ptr,
     total_tokens,
     window_size,
-    slot_stride,
-    swa_slots,
+    ring_row_stride_u64,
     RECORD_U64: tl.constexpr,
     BLOCK_U64: tl.constexpr,
 ):
@@ -233,13 +235,14 @@ def _commit_spec_swa_ring_kernel(
     emitted = tl.load(emitted_counts_ptr + req).to(tl.int64)
     count = tl.minimum(emitted, seq_len)
     state_slot = tl.load(state_slots_ptr + req).to(tl.int64)
+    state_limit = tl.load(memory_capacity_ptr).to(tl.int64)
     if (
         (count <= 0)
         | (col >= count)
         | (q_start < 0)
         | (q_start >= total_tokens)
         | (state_slot <= 0)
-        | (state_slot >= swa_slots)
+        | (state_slot >= state_limit)
     ):
         return
 
@@ -247,11 +250,11 @@ def _commit_spec_swa_ring_kernel(
     pos = tl.load(positions_ptr + src_idx).to(tl.int64)
     if pos < 0:
         return
-    dst_slot = state_slot * slot_stride + (pos % window_size)
+    dst_base = state_slot * ring_row_stride_u64 + (pos % window_size) * RECORD_U64
     offs = tl.arange(0, BLOCK_U64)
     mask = offs < RECORD_U64
     vals = tl.load(records_u64_ptr + src_idx * RECORD_U64 + offs, mask=mask, other=0)
-    tl.store(ring_cache_u64_ptr + dst_slot * RECORD_U64 + offs, vals, mask=mask)
+    tl.store(ring_cache_u64_ptr + dst_base + offs, vals, mask=mask)
 
 
 @torch.library.custom_op(
@@ -309,25 +312,25 @@ def _stage_swa_prior_op(
     positions: torch.Tensor,
     query_start_loc: torch.Tensor,
     state_slots: torch.Tensor,
+    memory_capacity: torch.Tensor,
     window_size: int,
-    slot_stride: int,
-    swa_slots: int,
 ) -> None:
     num_seqs = int(state_slots.shape[0])
     total_tokens = int(positions.shape[0])
     if num_seqs <= 0 or total_tokens == 0:
         return
+    ring_u64 = ring_cache.view(torch.int64)
     with torch.cuda.device(ring_cache.device):
         _stage_swa_prior_kernel[(num_seqs, window_size)](
-            ring_cache.view(torch.int64),
+            ring_u64,
             chunk_cache.view(torch.int64),
             positions,
             query_start_loc,
             state_slots,
+            memory_capacity,
             total_tokens,
             window_size,
-            slot_stride,
-            swa_slots,
+            int(ring_u64.stride(0)),
             RECORD_U64=_RECORD_U64,
             BLOCK_U64=_BLOCK_U64,
             **_SWA_STAGE_LAUNCH_OPTIONS,
@@ -341,9 +344,8 @@ def _stage_swa_prior_fake(
     positions: torch.Tensor,
     query_start_loc: torch.Tensor,
     state_slots: torch.Tensor,
+    memory_capacity: torch.Tensor,
     window_size: int,
-    slot_stride: int,
-    swa_slots: int,
 ) -> None:
     pass
 
@@ -355,26 +357,26 @@ def _commit_swa_ring_op(
     positions: torch.Tensor,
     query_start_loc: torch.Tensor,
     state_slots: torch.Tensor,
+    memory_capacity: torch.Tensor,
     window_size: int,
-    slot_stride: int,
-    swa_slots: int,
 ) -> None:
     num_seqs = int(state_slots.shape[0])
     total_tokens = int(positions.shape[0])
     if num_seqs <= 0 or total_tokens == 0:
         return
+    ring_u64 = ring_cache.view(torch.int64)
     with torch.cuda.device(ring_cache.device):
         _commit_swa_ring_kernel[(num_seqs, window_size)](
             chunk_cache.view(torch.int64),
-            ring_cache.view(torch.int64),
+            ring_u64,
             positions,
             query_start_loc,
             state_slots,
+            memory_capacity,
             num_seqs,
             total_tokens,
             window_size,
-            slot_stride,
-            swa_slots,
+            int(ring_u64.stride(0)),
             RECORD_U64=_RECORD_U64,
             BLOCK_U64=_BLOCK_U64,
             **_SWA_STAGE_LAUNCH_OPTIONS,
@@ -388,9 +390,8 @@ def _commit_swa_ring_fake(
     positions: torch.Tensor,
     query_start_loc: torch.Tensor,
     state_slots: torch.Tensor,
+    memory_capacity: torch.Tensor,
     window_size: int,
-    slot_stride: int,
-    swa_slots: int,
 ) -> None:
     pass
 
@@ -403,27 +404,27 @@ def _commit_spec_swa_ring_op(
     query_start_loc: torch.Tensor,
     state_slots: torch.Tensor,
     emitted_counts: torch.Tensor,
+    memory_capacity: torch.Tensor,
     max_width: int,
     window_size: int,
-    slot_stride: int,
-    swa_slots: int,
 ) -> None:
     num_seqs = int(state_slots.shape[0])
     total_tokens = int(positions.shape[0])
     if num_seqs <= 0 or total_tokens == 0 or max_width <= 0:
         return
+    ring_u64 = ring_cache.view(torch.int64)
     with torch.cuda.device(ring_cache.device):
         _commit_spec_swa_ring_kernel[(num_seqs, max_width)](
             records.view(torch.int64),
-            ring_cache.view(torch.int64),
+            ring_u64,
             positions,
             query_start_loc,
             state_slots,
             emitted_counts,
+            memory_capacity,
             total_tokens,
             window_size,
-            slot_stride,
-            swa_slots,
+            int(ring_u64.stride(0)),
             RECORD_U64=_RECORD_U64,
             BLOCK_U64=_BLOCK_U64,
             **_SWA_STAGE_LAUNCH_OPTIONS,
@@ -438,10 +439,9 @@ def _commit_spec_swa_ring_fake(
     query_start_loc: torch.Tensor,
     state_slots: torch.Tensor,
     emitted_counts: torch.Tensor,
+    memory_capacity: torch.Tensor,
     max_width: int,
     window_size: int,
-    slot_stride: int,
-    swa_slots: int,
 ) -> None:
     pass
 
@@ -458,11 +458,13 @@ def _warmup_ring_swa_staging(
     requests = torch.zeros((1,), dtype=torch.int32, device=device)
     query_start_loc = torch.zeros((2,), dtype=torch.int32, device=device)
     state_slots = torch.zeros((1,), dtype=torch.int64, device=device)
+    memory_capacity = torch.zeros((2,), dtype=torch.int64, device=device)
     out_slots = torch.zeros((1,), dtype=torch.int64, device=device)
     out_indices = torch.zeros((1, window_size), dtype=torch.int32, device=device)
     out_lengths = torch.zeros((1,), dtype=torch.int32, device=device)
-    ring_u64 = torch.zeros((1, PAGE_RECORDS, _RECORD_U64), dtype=torch.int64, device=device)
-    chunk_u64 = torch.zeros((1, PAGE_RECORDS, _RECORD_U64), dtype=torch.int64, device=device)
+    ring_u64 = torch.zeros((1, window_size, _RECORD_U64), dtype=torch.int64, device=device)
+    chunk_u64 = torch.zeros((1, window_size, _RECORD_U64), dtype=torch.int64, device=device)
+    ring_row_stride_u64 = int(ring_u64.stride(0))
 
     with torch.cuda.device(device):
         warmup_triton(
@@ -491,10 +493,10 @@ def _warmup_ring_swa_staging(
                 positions,
                 query_start_loc,
                 state_slots,
+                memory_capacity,
                 1,
                 window_size,
-                PAGE_RECORDS,
-                1,
+                ring_row_stride_u64,
             ),
             (1, 1),
             RECORD_U64=_RECORD_U64,
@@ -509,11 +511,11 @@ def _warmup_ring_swa_staging(
                 positions,
                 query_start_loc,
                 state_slots,
+                memory_capacity,
                 1,
                 1,
                 window_size,
-                PAGE_RECORDS,
-                1,
+                ring_row_stride_u64,
             ),
             (1, 1),
             RECORD_U64=_RECORD_U64,
@@ -532,10 +534,10 @@ def _warmup_ring_swa_staging(
                     query_start_loc,
                     state_slots,
                     emitted,
+                    memory_capacity,
                     1,
                     window_size,
-                    PAGE_RECORDS,
-                    1,
+                    ring_row_stride_u64,
                 ),
                 (1, 1),
                 RECORD_U64=_RECORD_U64,
@@ -715,6 +717,7 @@ class PreparedGlm54Stack:
         position_axes: int = 3,
         record_swa: bool = False,
         verification_width: int = 1,
+        memory_capacity: torch.Tensor | None = None,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 stack mode must be 'decode' or 'prefill', got {mode!r}")
@@ -747,7 +750,7 @@ class PreparedGlm54Stack:
         if metadata.sample_indices.shape != scratch.hidden.shape[:1]:
             raise ValueError("GLM-5.4 sample indices and hidden-output capacities differ")
 
-        blocks_per_page, _, swa_blocks_per_slot = resolve_page_geometry(
+        blocks_per_page, _, _ = resolve_page_geometry(
             page_tokens,
             loop_swa_window=text.loop_swa_window,
         )
@@ -780,16 +783,26 @@ class PreparedGlm54Stack:
         self.paged_swa = paged_swa
         self.record_swa = bool(record_swa and not paged_swa)
         self.verification_width = int(verification_width)
-        self._swa_blocks_per_slot = swa_blocks_per_slot
-        self._swa_slot_stride = swa_blocks_per_slot * PAGE_RECORDS
-        self._swa_slot_capacity = (
-            0 if paged_swa else int(first_loop_state.cache.shape[0]) // swa_blocks_per_slot
-        )
+        self._extra_page_size = int(first_loop_state.cache.shape[1])
+        if memory_capacity is not None:
+            if (
+                not isinstance(memory_capacity, torch.Tensor)
+                or memory_capacity.ndim < 1
+                or memory_capacity.numel() < 1
+                or memory_capacity.dtype != torch.int64
+                or memory_capacity.device != self.device
+            ):
+                raise ValueError("GLM-5.4 stack memory_capacity must be a nonempty int64 tensor on stack device")
+            self.memory_capacity = memory_capacity
+        else:
+            self.memory_capacity = persistent_copy(
+                torch.tensor([int(first_loop_state.cache.shape[0])], dtype=torch.int64, device=self.device)
+            )
         self._use_ring_swa_staging = (not paged_swa) and (
             mode == "prefill" or self.record_swa or self.tokens > self.sequences
         )
         self._chunk_swa_blocks = (
-            _chunk_swa_blocks(self.sequences, self.tokens, self.loop_swa_window)
+            _chunk_swa_blocks(self.sequences, self.tokens, self.loop_swa_window, self._extra_page_size)
             if self._use_ring_swa_staging
             else 0
         )
@@ -827,8 +840,8 @@ class PreparedGlm54Stack:
             for gate in weights.loop_gates
         )
 
-        # In ring mode, swa_block_table entries are 64-record block indices; in paged mode,
-        # match the logical or expanded table granularity configured on metadata.
+        # In ring mode, each state_slot owns one loop_swa_window-record ring inside state_pool;
+        # in paged mode, match the logical or expanded table granularity configured on metadata.
         if paged_swa:
             logical_blocks = int(metadata.indexed.block_table.shape[1])
             swa_blocks = int(metadata.indexed.swa_block_table.shape[1])
@@ -842,7 +855,7 @@ class PreparedGlm54Stack:
                     f"block_table width ({logical_blocks}) or expanded blocks ({logical_blocks * blocks_per_page})"
                 )
         else:
-            swa_builder_page_size = PAGE_RECORDS
+            swa_builder_page_size = self._extra_page_size
 
         self.swa_slot_builder = PreparedSwaSlotBuilder(
             page_size=swa_builder_page_size,
@@ -969,10 +982,6 @@ class PreparedGlm54Stack:
             layer.rebind_pages()
         for layer in self.cycle1_layers:
             layer.rebind_pages()
-        if not self.paged_swa:
-            loop_state = self.state.layers[self.loop_start].loop
-            assert loop_state is not None
-            self._swa_slot_capacity = int(loop_state.cache.shape[0]) // self._swa_blocks_per_slot
 
     def commit_swa_records(
         self,
@@ -999,10 +1008,9 @@ class PreparedGlm54Stack:
                 indexed.query_start_loc,
                 indexed.state_slots,
                 counts_i32,
+                self.memory_capacity,
                 self.verification_width,
                 self.loop_swa_window,
-                self._swa_slot_stride,
-                self._swa_slot_capacity,
             )
 
     def _embed(self, metadata: DecoderMetadata) -> torch.Tensor:
@@ -1048,7 +1056,7 @@ class PreparedGlm54Stack:
 
         # One transient chunk-SWA buffer reused serially across all loop layers in cycle 1.
         chunk_swa_cache = torch.empty(
-            (self._chunk_swa_blocks, PAGE_RECORDS, LATENT_RECORD_BYTES),
+            (self._chunk_swa_blocks, self._extra_page_size, LATENT_RECORD_BYTES),
             dtype=torch.uint8,
             device=hidden.device,
         )
@@ -1065,9 +1073,8 @@ class PreparedGlm54Stack:
                 indexed.positions,
                 indexed.query_start_loc,
                 indexed.state_slots,
+                self.memory_capacity,
                 self.loop_swa_window,
-                self._swa_slot_stride,
-                self._swa_slot_capacity,
             )
             prev_topk, prev_len = first_cycle_topk[offset]
             hidden, _, _ = cycle1_layer(
@@ -1092,9 +1099,8 @@ class PreparedGlm54Stack:
                     indexed.positions,
                     indexed.query_start_loc,
                     indexed.state_slots,
+                    self.memory_capacity,
                     self.loop_swa_window,
-                    self._swa_slot_stride,
-                    self._swa_slot_capacity,
                 )
 
         return hidden, (None if recorded is None else tuple(recorded))

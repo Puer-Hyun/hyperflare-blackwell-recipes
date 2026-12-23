@@ -187,16 +187,34 @@ class MLAScratch:
         )
 
 
-def _validate_cache_tensor(cache: torch.Tensor, device: torch.device, label: str) -> None:
+def _validate_cache_tensor(
+    cache: torch.Tensor,
+    device: torch.device,
+    label: str,
+    *,
+    expected_page_size: int = PAGE_RECORDS,
+) -> None:
     if (
         not isinstance(cache, torch.Tensor)
         or cache.dtype != torch.uint8
         or cache.ndim != 3
-        or tuple(cache.shape[1:]) != (PAGE_RECORDS, LATENT_RECORD_BYTES)
+        or tuple(cache.shape[1:]) != (expected_page_size, LATENT_RECORD_BYTES)
         or cache.device != device
     ):
         raise ValueError(
-            f"{label} must be uint8 [blocks, {PAGE_RECORDS}, {LATENT_RECORD_BYTES}] on {device}"
+            f"{label} must be uint8 [blocks, {expected_page_size}, {LATENT_RECORD_BYTES}] on {device}"
+        )
+    min_block_stride = expected_page_size * LATENT_RECORD_BYTES
+    if (
+        cache.stride(2) != 1
+        or cache.stride(1) != LATENT_RECORD_BYTES
+        or cache.stride(0) < min_block_stride
+        or cache.stride(0) % 16 != 0
+        or cache.data_ptr() % 16 != 0
+    ):
+        raise ValueError(
+            f"{label} must have packed 656-byte records and 16-byte-aligned block stride >= {min_block_stride}, "
+            f"got strides {tuple(cache.stride())}"
         )
 
 
@@ -342,10 +360,19 @@ class PreparedGlm54MLA:
         ):
             raise ValueError("GLM-5.4 MLA module geometry does not match canonical GLM-5.4 dimensions")
         _validate_cache_tensor(state.cache, device, "GLM-5.4 main latent cache")
+        extra_page_size = 0
         if dual_bank:
             if state.loop is None:
                 raise ValueError("dual-bank GLM-5.4 MLA requires state.loop to be allocated")
-            _validate_cache_tensor(state.loop.cache, device, "GLM-5.4 cycle-1 SWA latent cache")
+            extra_page_size = (
+                int(state.loop.window_tokens) if state.loop.ring_capacity > 0 else PAGE_RECORDS
+            )
+            _validate_cache_tensor(
+                state.loop.cache,
+                device,
+                "GLM-5.4 cycle-1 SWA latent cache",
+                expected_page_size=extra_page_size,
+            )
             if scratch.swa_selected_indices is None or scratch.swa_selected_lengths is None:
                 raise ValueError("dual-bank GLM-5.4 MLA requires scratch SWA selection buffers")
 
@@ -375,6 +402,7 @@ class PreparedGlm54MLA:
         self.blocks_per_page = blocks_per_page
         self.dual_bank = bool(dual_bank)
         self.cache_only = bool(cache_only)
+        self._extra_page_size = extra_page_size
         self.position_axes = position_axes
         self.mrope_section = resolved_section
         self.rope_theta = resolved_theta
@@ -673,6 +701,7 @@ class PreparedGlm54MLA:
         assert state.loop is not None
         assert scratch.swa_selected_indices is not None and scratch.swa_selected_lengths is not None
         window_tokens = int(state.loop.window_tokens)
+        extra_page_size = self._extra_page_size
         caps = sparse_mla.Caps(
             device=self.device,
             num_q_heads=self.heads,
@@ -689,7 +718,7 @@ class PreparedGlm54MLA:
             cache_record_bytes=LATENT_RECORD_BYTES,
             has_extra_cache=True,
             max_extra_width=window_tokens,
-            extra_page_size=PAGE_RECORDS,
+            extra_page_size=extra_page_size,
             mode=sparse_mode,
         )
         attention = PreparedSparseMLA(
@@ -711,7 +740,7 @@ class PreparedGlm54MLA:
             swa_slot_builder
             if swa_slot_builder is not None
             else PreparedSwaSlotBuilder(
-                page_size=self.page_tokens,
+                page_size=extra_page_size if state.loop.ring_capacity > 0 else self.page_tokens,
                 window_size=window_tokens,
                 max_window=int(scratch.swa_selected_indices.shape[1]),
                 ring_capacity=int(state.loop.ring_capacity),
@@ -759,6 +788,16 @@ class PreparedGlm54MLA:
         if int(cycle1_scratch.query.shape[0]) != self.rows or int(cycle1_scratch.query.shape[1]) != self.heads:
             raise ValueError("prepare_cycle1 scratch rows and heads must match cycle 0")
 
+        extra_page_size = (
+            int(self.state.loop.window_tokens) if self.state.loop.ring_capacity > 0 else PAGE_RECORDS
+        )
+        _validate_cache_tensor(
+            self.state.loop.cache,
+            self.device,
+            "GLM-5.4 cycle-1 SWA latent cache",
+            expected_page_size=extra_page_size,
+        )
+
         view = object.__new__(PreparedGlm54MLA)
         view.module = self.module
         view.state = self.state
@@ -774,6 +813,7 @@ class PreparedGlm54MLA:
         view.blocks_per_page = self.blocks_per_page
         view.dual_bank = True
         view.cache_only = False
+        view._extra_page_size = extra_page_size
         view.position_axes = self.position_axes
         view.mrope_section = self.mrope_section
         view.rope_theta = self.rope_theta
@@ -836,7 +876,12 @@ class PreparedGlm54MLA:
         """Bind replacement cycle-1 SWA latent storage before CUDA graph capture."""
         if not self.dual_bank:
             raise ValueError("rebind_extra_cache requires dual-bank GLM-5.4 MLA")
-        _validate_cache_tensor(extra_cache, self.device, "replacement cycle-1 SWA latent cache")
+        _validate_cache_tensor(
+            extra_cache,
+            self.device,
+            "replacement cycle-1 SWA latent cache",
+            expected_page_size=self._extra_page_size,
+        )
         self.extra_cache = extra_cache
         self.writer.rebind_cache(extra_cache)
         if self.attention is not None:

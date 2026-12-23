@@ -267,11 +267,7 @@ class PreparedSpeculativeDecode:
         o, b, w = owner, batch, width
         device = o.pool.backing.device
         blocks = int(o.inputs.page_tables.shape[1])
-        self.swa_blocks = (
-            blocks
-            if o.pool.paged_swa
-            else o.pool.swa_pages_per_slot * o.pool.blocks_per_page
-        )
+        self.swa_blocks = blocks if o.pool.paged_swa else 1
         self.vocabulary_parallel = o.vocabulary_parallel
         self.columns = (
             int(o.scratch.local_logits.shape[1])
@@ -344,6 +340,7 @@ class PreparedSpeculativeDecode:
             vocabulary_parallel=self.vocabulary_parallel,
             record_swa=bool(w > 1 and not o.pool.paged_swa),
             verification_width=w,
+            memory_capacity=o.pool.memory_capacity,
             **o.collectives,
         )
 

@@ -879,10 +879,15 @@
     `glm_loop_vision` encoder, 64–32,768 patch capacities, 3D MRoPE
     `prefill_positions` + per-request continuation delta) once Helios
     `ImageLayoutKind::Glm` 3D position emission (`NVIDIA/hyperflare-inference#1386`)
-    lands, and qualify remaining GLM-5.4 text configurations beyond single-host
-    SM120 TP4 `--enable-offload --offload-only` (resident TP8 on 8× SM120,
-    resident TP4 on >= 128 GiB GPUs, SM121, SM103, `--paged-swa`,
-    `--host-embedding`, `--no-context-parallel`, and `--prompt-logprobs` live
-    serving). Close once multimodal export/serving and each remaining target
-    configuration pass hardware qualification.
+    lands, add decode context parallelism (DCP) over sharded KV/index/SWA planes
+    when needed for multi-rank long-context capacity, add `glm54` to the pinned
+    offline template fixture generator (`prepare_templates.py` in
+    `NVIDIA/hyperflare-inference`) and re-enable its CI parametrization in
+    `.github/workflows/python-cpu.yml`, and qualify full 78-layer exported-core
+    GLM-5.4 text serving across target configurations (SM120 TP4
+    `--enable-offload --offload-only`, resident TP8 on 8× SM120, resident TP4 on
+    >= 128 GiB GPUs, SM121, SM103, `--paged-swa`, `--host-embedding`, and
+    `--prompt-logprobs` live serving). Close once multimodal export/serving,
+    DCP, template fixture coverage, and each target configuration pass hardware
+    qualification.
 

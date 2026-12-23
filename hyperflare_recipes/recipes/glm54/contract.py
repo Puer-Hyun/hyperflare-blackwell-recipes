@@ -41,15 +41,18 @@ def checkpoint_encoding(name: str, dtype, shape):
     """Lossless KV codec encoding for one contiguous GLM-5.4 checkpoint field.
 
     Index pages of trailing shape ``(64, 132)`` use ``CodecEncoding.INDEX_132``.
-    Latent pages of trailing shape ``(64, 656)`` use ``CodecEncoding.LATENT_656``
-    when provided by the installed runtime codec table and ``CodecEncoding.BYTES``
-    otherwise.
+    Latent pages and cycle-1 SWA rings of trailing shape ``(64 * k, 656)`` use
+    ``CodecEncoding.LATENT_656`` when provided by the installed runtime codec
+    table and ``CodecEncoding.BYTES`` otherwise.
     """
     if str(dtype) == "torch.uint8":
         dims = tuple(shape)
-        if name.endswith((".latent", ".latent_page")) and len(dims) >= 2 and dims[-2:] == (
-            PAGE_RECORDS,
-            LATENT_RECORD_BYTES,
+        if (
+            name.endswith((".latent", ".latent_page"))
+            and len(dims) >= 2
+            and dims[-1] == LATENT_RECORD_BYTES
+            and dims[-2] > 0
+            and dims[-2] % PAGE_RECORDS == 0
         ):
             latent_656 = getattr(c.CodecEncoding, "LATENT_656", None)
             nbytes = math.prod(dims)
@@ -131,33 +134,29 @@ def mla_history_regions(
     loop_start: int = 26,
     loop_swa_window: int = LOOP_SWA_WINDOW,
     paged_swa: bool = False,
-    context_ranks: int = 1,
 ) -> list[dict]:
-    """Register GLM-5.4 paged latent, cycle-1 SWA, and full-indexer regions.
+    """Register GLM-5.4 paged latent, optional paged cycle-1 SWA, and full-indexer regions.
 
-    GLM-5.4 stores 78 full-context MLA ``(64, 656)`` ``PAGED_LATENT`` planes,
-    28 cycle-1 sliding-window ``(64, 656)`` planes for physical loop layers
-    26..53 (registered as ``SLIDING_WINDOW`` with ``window_tokens=loop_swa_window``
-    for fixed per-request rings, or ``PAGED_LATENT`` with ``window_tokens=0``
-    when ``paged_swa=True``), and 21 full-indexer ``(64, 132)`` ``PAGED_LATENT``
-    planes (plus 1 latent plane and 1 indexer plane for MTP layer 78 when
-    speculating). Unlike pooled indexers, GLM-5.4 writes one 132-byte index
-    record per token (``index_group_size=1``).
+    GLM-5.4 stores 78 full-context MLA ``(64, 656)`` ``PAGED_LATENT`` planes and
+    21 full-indexer ``(64, 132)`` ``PAGED_LATENT`` planes (plus 1 latent plane
+    and 1 indexer plane for MTP layer 78 when speculating). Unlike pooled
+    indexers, GLM-5.4 writes one 132-byte index record per token
+    (``index_group_size=1``). When ``paged_swa=True``, the 28 cycle-1 loop
+    layers (26..53) also register ``(64, 656)`` ``PAGED_LATENT`` planes; in ring
+    mode (``paged_swa=False``), cycle-1 SWA rings live directly inside
+    ``state_pool`` (``CONTINUATION_STATE``) and are omitted from external KV
+    history regions.
     """
     if type(replicated) is not bool:
         raise ValueError("MLA history region replicated flag must be a bool")
     if type(paged_swa) is not bool:
         raise ValueError("MLA history region paged_swa flag must be a bool")
-    if type(context_ranks) is not int or context_ranks < 1:
-        raise ValueError("MLA history region context_ranks must be a positive integer")
-    unit = PAGE_RECORDS * context_ranks
-    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % unit != 0:
-        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {unit}, got {page_tokens!r}")
+    if type(page_tokens) is not int or page_tokens <= 0 or page_tokens % PAGE_RECORDS != 0:
+        raise ValueError(f"GLM-5.4 page_tokens must be a positive multiple of {PAGE_RECORDS}, got {page_tokens!r}")
     if type(loop_swa_window) is not int or loop_swa_window <= 0:
         raise ValueError(f"GLM-5.4 loop_swa_window must be a positive integer, got {loop_swa_window!r}")
 
-    blocks_per_page = page_tokens // unit
-    tokens_per_record = context_ranks
+    blocks_per_page = page_tokens // PAGE_RECORDS
     cache_regions: list[dict] = []
 
     def register_latent(name: str, tensor: torch.Tensor) -> None:
@@ -168,22 +167,8 @@ def mla_history_regions(
                 name,
                 view,
                 p.PAGED_LATENT,
-                tokens_per_record=tokens_per_record,
+                tokens_per_record=1,
                 window_tokens=0,
-                replicated=replicated,
-            )
-        )
-
-    def register_loop_latent(name: str, tensor: torch.Tensor) -> None:
-        view = _page_view(tensor, blocks_per_page=blocks_per_page, record_bytes=LATENT_RECORD_BYTES, label=name)
-        cache_regions.append(
-            c.history_region(
-                buffers,
-                name,
-                view,
-                p.PAGED_LATENT if paged_swa else p.SLIDING_WINDOW,
-                tokens_per_record=tokens_per_record,
-                window_tokens=0 if paged_swa else loop_swa_window,
                 replicated=replicated,
             )
         )
@@ -196,7 +181,7 @@ def mla_history_regions(
                 name,
                 view,
                 p.PAGED_LATENT,
-                tokens_per_record=tokens_per_record,
+                tokens_per_record=1,
                 window_tokens=0,
                 replicated=replicated,
             )
@@ -206,15 +191,15 @@ def mla_history_regions(
         latent = _extract_latent_tensor(state)
         if latent is not None:
             register_latent(f"cache.{layer_idx}.latent", latent)
-        if loop_layers is None:
+        if paged_swa and loop_layers is None:
             loop_tensor = _extract_loop_tensor(state)
             if loop_tensor is not None:
-                register_loop_latent(f"cache.{layer_idx}.loop1.latent", loop_tensor)
+                register_latent(f"cache.{layer_idx}.loop1.latent", loop_tensor)
         index_tensor = _extract_index_tensor(state)
         if index_tensor is not None:
             register_index(f"cache.{layer_idx}.index", index_tensor)
 
-    if loop_layers is not None:
+    if paged_swa and loop_layers is not None:
         items = (
             sorted(loop_layers.items())
             if isinstance(loop_layers, Mapping)
@@ -224,7 +209,7 @@ def mla_history_regions(
             latent = _extract_latent_tensor(entry)
             if latent is None:
                 raise ValueError(f"cycle-1 loop layer {layer_idx} is missing its latent cache tensor")
-            register_loop_latent(f"cache.{layer_idx}.loop1.latent", latent)
+            register_latent(f"cache.{layer_idx}.loop1.latent", latent)
 
     if mtp_layer is not None:
         mtp_idx = len(layers)

@@ -38,7 +38,6 @@ class BatchInputs:
     token_ids: torch.Tensor
     page_tables: torch.Tensor
     sample_enabled: torch.Tensor
-    prefill_positions: torch.Tensor | None = field(default=None, kw_only=True)
     steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
@@ -49,7 +48,6 @@ class BatchInputs:
         device,
         *,
         capacity: int = 4,
-        prefill_positions: bool = False,
         steering: bool = False,
         persistent: bool = False,
     ) -> BatchInputs:
@@ -73,7 +71,6 @@ class BatchInputs:
             token_ids=zeros((tokens,), torch.int64),
             page_tables=zeros((capacity, blocks), torch.int32).fill_(-1),
             sample_enabled=zeros((capacity,), torch.int32),
-            prefill_positions=zeros((tokens, 3), torch.int64) if prefill_positions else None,
             steering_scales=zeros((capacity,), torch.float32) if steering else None,
         )
 
@@ -180,44 +177,43 @@ def compute_swa_token_slots(
     requests: torch.Tensor,
     state_slots: torch.Tensor,
     *,
-    page_tokens: int = DEFAULT_PAGE_TOKENS,
     loop_swa_window: int = LOOP_SWA_WINDOW,
 ) -> torch.Tensor:
     """Map active tokens to per-slot ring addresses in ``LoopMLAState.cache``.
 
-    Each continuation ``state_slot`` owns ``swa_blocks_per_slot`` contiguous
-    64-record blocks (stride ``swa_blocks_per_slot * 64`` records). Logical
-    position ``pos`` writes to ``state_slot * slot_stride + (pos % loop_swa_window)``,
-    matching ``PreparedSwaSlotBuilder(page_size=64, window_size=loop_swa_window,
+    Each continuation ``state_slot`` owns one ``loop_swa_window``-record ring
+    inside ``state_pool`` (or standalone ring cache of shape
+    ``(slots, loop_swa_window, 656)``). Logical position ``pos`` writes to
+    ``state_slot * loop_swa_window + (pos % loop_swa_window)``, matching
+    ``PreparedSwaSlotBuilder(page_size=loop_swa_window, window_size=loop_swa_window,
     ring_capacity=loop_swa_window)``. Inactive tokens produce ``-1``.
     """
-    _, _, swa_blocks_per_slot = resolve_page_geometry(
-        page_tokens,
-        loop_swa_window=loop_swa_window,
-    )
-    slot_stride = swa_blocks_per_slot * PAGE_RECORDS
+    if type(loop_swa_window) is not int or loop_swa_window <= 0:
+        raise ValueError(f"GLM-5.4 loop_swa_window must be a positive integer, got {loop_swa_window!r}")
     safe_req = requests.to(torch.int64).clamp(0, state_slots.shape[0] - 1)
     token_state = state_slots[safe_req].to(torch.int64)
     live = (positions >= 0) & (token_state > 0)
     safe_pos = positions.clamp_min(0).to(torch.int64)
-    return torch.where(live, token_state * slot_stride + (safe_pos % loop_swa_window), -1)
+    return torch.where(live, token_state * loop_swa_window + (safe_pos % loop_swa_window), -1)
 
 
 def compute_swa_block_table(
     state_slots: torch.Tensor,
     *,
-    swa_blocks_per_slot: int,
+    swa_blocks_per_slot: int = 1,
 ) -> torch.Tensor:
     """Build per-request int32 ring block tables ``[rows, swa_blocks_per_slot]`` for SWA slot lookup.
 
-    Active row ``r`` with positive ``state_slots[r]`` maps to
-    ``[state_slots[r] * swa_blocks_per_slot + b for b in range(swa_blocks_per_slot)]``;
-    inactive rows hold ``-1``.
+    With ``swa_blocks_per_slot=1`` (the default for ring-mode caches of page
+    size ``loop_swa_window``), active row ``r`` maps to ``[state_slots[r]]``
+    and inactive rows hold ``[-1]``.
     """
     if type(swa_blocks_per_slot) is not int or swa_blocks_per_slot <= 0:
         raise ValueError(f"swa_blocks_per_slot must be a positive integer, got {swa_blocks_per_slot!r}")
-    offsets = torch.arange(swa_blocks_per_slot, dtype=torch.int64, device=state_slots.device)
     active = state_slots > 0
+    if swa_blocks_per_slot == 1:
+        return torch.where(active, state_slots.to(torch.int64), -1).to(torch.int32)[:, None]
+    offsets = torch.arange(swa_blocks_per_slot, dtype=torch.int64, device=state_slots.device)
     blocks = state_slots.to(torch.int64)[:, None] * swa_blocks_per_slot + offsets[None, :]
     return torch.where(active[:, None], blocks, -1).to(torch.int32)
 
@@ -285,7 +281,7 @@ def pack_speculative_metadata(
         raise ValueError("speculative batch and verification width must be positive")
     tokens = batch * width
     device = candidates.device
-    blocks_per_page, _, swa_blocks_per_slot = resolve_page_geometry(
+    blocks_per_page, _, _ = resolve_page_geometry(
         page_tokens,
         loop_swa_window=loop_swa_window,
     )
@@ -325,18 +321,17 @@ def pack_speculative_metadata(
             blocks_per_page=blocks_per_page,
         )
     else:
-        if swa_blocks is not None and swa_blocks != swa_blocks_per_slot:
+        if swa_blocks is not None and swa_blocks != 1:
             raise ValueError(
-                f"ring SWA swa_blocks ({swa_blocks}) must equal swa_blocks_per_slot ({swa_blocks_per_slot})"
+                f"ring SWA swa_blocks ({swa_blocks}) must equal 1 (one {loop_swa_window}-record ring per state slot)"
             )
         swa_token_slots = compute_swa_token_slots(
             positions,
             requests,
             state_slots,
-            page_tokens=page_tokens,
             loop_swa_window=loop_swa_window,
         )
-        swa_block_table = compute_swa_block_table(state_slots, swa_blocks_per_slot=swa_blocks_per_slot)
+        swa_block_table = compute_swa_block_table(state_slots, swa_blocks_per_slot=1)
 
     source = (row * width + column).clamp(0, tokens - 1)
     token_ids = torch.where(live, candidates.reshape(-1)[source].to(torch.int64), 0)
@@ -372,11 +367,11 @@ def pack_speculative_metadata(
 class PreparedBatch:
     """Validate native request uploads and pack GLM-5.4 MRoPE, paged MLA, and cycle-1 SWA metadata.
 
-    Rust uploads prefill spans (and optional 3D prompt positions) to every rank.
-    Decode and speculative graphs gather pending tokens and consumed positions
-    from replicated GPU request state. Validation precedes all persistent state
-    writes; rejected or stale rows emit inactive sentinels (``-1`` positions and
-    slots, ``0`` token IDs) and perform zero cache writes.
+    Rust uploads prefill spans to every rank. Decode and speculative graphs
+    gather pending tokens and consumed positions from replicated GPU request
+    state. Validation precedes all persistent state writes; rejected or stale
+    rows emit inactive sentinels (``-1`` positions and slots, ``0`` token IDs)
+    and perform zero cache writes.
     """
 
     def __init__(
@@ -394,7 +389,6 @@ class PreparedBatch:
         page_tokens: int | None = None,
         loop_swa_window: int | None = None,
         paged_swa: bool | None = None,
-        swa_slot_capacity: int | None = None,
         verification_width: int = 1,
         validate_prefill=None,
     ):
@@ -446,7 +440,7 @@ class PreparedBatch:
             first_loop.window_tokens if (loop_swa_window is None and first_loop is not None)
             else (LOOP_SWA_WINDOW if loop_swa_window is None else loop_swa_window)
         )
-        blocks_per_page, _, swa_blocks_per_slot = resolve_page_geometry(
+        blocks_per_page, _, _ = resolve_page_geometry(
             resolved_page_tokens,
             loop_swa_window=resolved_window,
         )
@@ -458,24 +452,10 @@ class PreparedBatch:
                     f"GLM-5.4 paged SWA metadata swa_blocks ({swa_blocks}) must equal "
                     f"blocks ({blocks}) or blocks * blocks_per_page ({blocks * blocks_per_page})"
                 )
-        elif swa_blocks != swa_blocks_per_slot:
+        elif swa_blocks != 1:
             raise ValueError(
-                f"GLM-5.4 ring SWA metadata swa_blocks ({swa_blocks}) must equal "
-                f"swa_blocks_per_slot ({swa_blocks_per_slot})"
+                f"GLM-5.4 ring SWA metadata swa_blocks ({swa_blocks}) must equal 1"
             )
-
-        if inputs.prefill_positions is not None:
-            pos_buf = inputs.prefill_positions
-            if (
-                pos_buf.ndim != 2
-                or pos_buf.shape[1] != 3
-                or pos_buf.shape[0] < tokens
-                or pos_buf.dtype != torch.int64
-                or pos_buf.device != inputs.token_ids.device
-            ):
-                raise ValueError(
-                    f"GLM-5.4 prefill_positions must be int64 [>= {tokens}, 3] on {inputs.token_ids.device}"
-                )
 
         if mrope_delta is None and pool is not None:
             mrope_delta = pool.reserved_region(MROPE_DELTA_REGION)
@@ -490,12 +470,6 @@ class PreparedBatch:
         ):
             raise ValueError("GLM-5.4 state_capacity must be an int64 [1] tensor")
         self.state_capacity = state_capacity
-
-        if swa_slot_capacity is None and not resolved_paged_swa and first_loop is not None:
-            swa_slot_capacity = first_loop.cache.shape[0] // swa_blocks_per_slot
-        if swa_slot_capacity is not None and (type(swa_slot_capacity) is not int or swa_slot_capacity < 2):
-            raise ValueError(f"GLM-5.4 swa_slot_capacity must be an integer >= 2, got {swa_slot_capacity!r}")
-        self.swa_slot_capacity = swa_slot_capacity
 
         self.inputs = inputs
         self.requests = requests
@@ -512,7 +486,6 @@ class PreparedBatch:
         self.blocks_per_page = blocks_per_page
         self.loop_swa_window = resolved_window
         self.paged_swa = resolved_paged_swa
-        self.swa_blocks_per_slot = swa_blocks_per_slot
         self.swa_blocks = swa_blocks
         self.verification_width = verification_width
         self._has_steering = metadata.steering_scale is not None
@@ -535,20 +508,12 @@ class PreparedBatch:
     def rebind_pages(
         self,
         pages: torch.Tensor | None = None,
-        *,
-        swa_slot_capacity: int | None = None,
     ) -> None:
-        """Refresh page and SWA ring slot capacities after KV pool replacement."""
+        """Refresh page capacity binding after KV pool replacement."""
         if pages is not None:
             self.pages = pages
         elif self.pool is not None:
             self.pages = self.pool.memory_capacity[1:]
-        if swa_slot_capacity is not None:
-            self.swa_slot_capacity = swa_slot_capacity
-        elif not self.paged_swa and self.pool is not None:
-            first_loop = next(iter(self.pool.decoder.loop_layers.values()), None)
-            if first_loop is not None:
-                self.swa_slot_capacity = first_loop.cache.shape[0] // self.swa_blocks_per_slot
 
     def validate(self) -> tuple[torch.Tensor, torch.Tensor]:
         b, r = self.inputs, self.requests
@@ -598,8 +563,6 @@ class PreparedBatch:
         valid = valid & (state > 0) & ~duplicate_state
         if self.state_capacity is not None:
             valid = valid & (state < self.state_capacity)
-        if not self.paged_swa and self.swa_slot_capacity is not None:
-            valid = valid & (state < self.swa_slot_capacity)
         pending = r.pending_token[safe_slots]
         if self.mode == "prefill":
             uploaded = b.token_ids[: self.tokens]
@@ -728,18 +691,6 @@ class PreparedBatch:
                 torch.where(mrope_positions >= 0, mrope_positions, fallback_3d),
                 -1,
             ).contiguous()
-        elif self.mode == "prefill" and b.prefill_positions is not None:
-            uploaded_pos = (
-                b.prefill_positions[: self.tokens]
-                if source_offsets is None
-                else b.prefill_positions[source_offsets]
-            )
-            uploaded_3d = uploaded_pos.transpose(0, 1)
-            resolved_mrope = torch.where(
-                live_token[None, :],
-                torch.where(uploaded_3d >= 0, uploaded_3d, fallback_3d),
-                -1,
-            ).contiguous()
         else:
             resolved_mrope = fallback_3d.contiguous()
 
@@ -761,12 +712,11 @@ class PreparedBatch:
                 packed_positions,
                 packed_requests,
                 state_slots,
-                page_tokens=self.page_tokens,
                 loop_swa_window=self.loop_swa_window,
             )
             swa_block_table = compute_swa_block_table(
                 state_slots,
-                swa_blocks_per_slot=self.swa_blocks_per_slot,
+                swa_blocks_per_slot=1,
             )
 
         steering_scale = None
@@ -809,8 +759,6 @@ class PreparedBatch:
         )
 
     def finish(self, metadata: DecoderMetadata) -> None:
-        if self.mode == "prefill" and self.mrope_delta is not None and self.inputs.prefill_positions is not None:
-            self.commit_mrope_delta(metadata)
         self.token_state.consume(metadata.token_ids, metadata.indexed.query_start_loc)
 
 

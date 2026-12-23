@@ -24,7 +24,6 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
-    ContextParallelParameters,
     DraftQuantizationParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
@@ -63,10 +62,10 @@ _TARGET_PAGE_BYTES = _NUM_LAYERS * _LATENT_PAGE_BYTES + _NUM_FULL_INDEXERS * _IN
 _MTP_PAGE_BYTES = _TARGET_PAGE_BYTES + _LATENT_PAGE_BYTES + _INDEX_PAGE_BYTES  # 3,502,592
 _LOOP_SWA_PAGE_BYTES = _NUM_LOOP_LAYERS * _LATENT_PAGE_BYTES  # 1,175,552
 
-# Exact continuation row byte counts from continuation_layout() when context_ranks >= 2
-# (1 cycle-1 SWA block per loop layer; disabling context parallelism adds _LOOP_SWA_PAGE_BYTES).
-_PLAIN_STATE_ROW_BYTES = 4_640_512
-_MTP_STATE_ROW_BYTES = 4_741_376
+# Exact continuation row byte counts from continuation_layout() in default ring-SWA mode
+# (replicated 64-token pages; each loop layer holds a full 128-record ring in state_pool).
+_PLAIN_STATE_ROW_BYTES = 5_816_064
+_MTP_STATE_ROW_BYTES = 5_916_928
 
 # Operator scratch, CUDA graphs, collectives, and CUDA context.
 _BASE_GRAPH_BYTES = 6_144 << 20
@@ -182,12 +181,12 @@ def _converted_bf16_bytes(bf16_bytes: int, mode: str | None) -> int:
     return bf16_bytes
 
 
-def _costs(*, ranks: int, speculating: bool) -> RankCosts:
+def _costs(*, speculating: bool) -> RankCosts:
     return RankCosts(
         _MTP_STATE_ROW_BYTES if speculating else _PLAIN_STATE_ROW_BYTES,
         _MTP_PAGE_BYTES if speculating else _TARGET_PAGE_BYTES,
         _BASE_GRAPH_BYTES,
-        page_tokens=_PAGE_RECORDS * ranks,
+        page_tokens=_PAGE_RECORDS,
     )
 
 
@@ -291,7 +290,6 @@ class Glm54Parameters(RecipeParameters):
     tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
         offloaded_expert_bytes=_OFFLOADED_EXPERT_BYTES,
     )
-    context_parallel: ContextParallelParameters = ContextParallelParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     compress_expert_scales: bool = param(
         True,
@@ -375,9 +373,6 @@ class Glm54Parameters(RecipeParameters):
             draft_projection_quantization=None,
         )
 
-    def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
-        return super().filter_world_sizes(world_sizes, context)
-
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         spec = self.speculation
@@ -396,10 +391,13 @@ class Glm54Parameters(RecipeParameters):
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         costs = super().adjust_rank_costs(costs, context)
         if self.paged_swa:
-            return replace(costs, page_bytes=costs.page_bytes + _LOOP_SWA_PAGE_BYTES)
-        if not self.context_parallel.enabled:
-            # Without decode context parallelism (page_tokens=64), 128-token cycle-1 SWA rings span two blocks.
-            return replace(costs, state_row_bytes=costs.state_row_bytes + _LOOP_SWA_PAGE_BYTES)
+            # Paged SWA moves the 28 cycle-1 banks into KV_PAGES and keeps one partial
+            # 64-record page per loop layer in state_pool instead of a 128-record ring.
+            return replace(
+                costs,
+                state_row_bytes=costs.state_row_bytes - _LOOP_SWA_PAGE_BYTES,
+                page_bytes=costs.page_bytes + _LOOP_SWA_PAGE_BYTES,
+            )
         return costs
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
@@ -664,11 +662,11 @@ RECIPE = Recipe(
     # b12x retains activation scales for A4 prefill launches in W4A16 expert paths when set.
     b12x_environment=MappingProxyType({"B12X_W4A16_A4_PREFILL": "1"}),
     ranks=MappingProxyType({
-        4: _costs(ranks=4, speculating=True),
-        8: _costs(ranks=8, speculating=True),
+        4: _costs(speculating=True),
+        8: _costs(speculating=True),
     }),
     plain_ranks=MappingProxyType({
-        4: _costs(ranks=4, speculating=False),
-        8: _costs(ranks=8, speculating=False),
+        4: _costs(speculating=False),
+        8: _costs(speculating=False),
     }),
 )
