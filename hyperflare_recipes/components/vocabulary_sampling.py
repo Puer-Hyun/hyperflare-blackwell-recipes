@@ -51,7 +51,11 @@ def _pad_pow2(n: int, minimum: int = 2) -> int:
 
 def _launch_op(op, args: tuple) -> None:
     """Launch a prepared Triton op safely under eager, CUDA graph, torch.compile, and interpreter."""
-    compiled = None if (torch.compiler.is_compiling() or get_proxy_mode() is not None) else op.compiled
+    compiling = torch.compiler.is_compiling() or get_proxy_mode() is not None
+    if not compiling and op.compiled is None:
+        op.kernel[op.grid](*args, **op.options)
+        return
+    compiled = None if compiling else op.compiled
     launch_triton(op.kernel, compiled, args, op.grid, **op.options)
 
 
@@ -766,6 +770,9 @@ def _score_tiles(
                     tl.store(Summary + sbase + 4, 0.0)
                     if HAS_CONFIDENCE:
                         tl.store(Summary + sbase + 5, 0.0)
+                    if HAS_RAW_LSE:
+                        tl.store(Summary + sbase + 6, -float("inf"))
+                        tl.store(Summary + sbase + 7, 0.0)
             else:
                 if EMIT_GPU_FENCE:
                     tl.debug_barrier()
@@ -788,6 +795,10 @@ def _score_tiles(
                             Partials, Summary, out_idx,
                             BLOCKS=BLOCKS, PAD=SUMMARY_PAD, HAS_CONFIDENCE=HAS_CONFIDENCE, COHERENT=EMIT_GPU_FENCE,
                         )
+                        if HAS_RAW_LSE:
+                            sbase = out_idx.to(tl.int64) * 32
+                            tl.store(Summary + sbase + 6, -float("inf"))
+                            tl.store(Summary + sbase + 7, 0.0)
                     if EMIT_GPU_FENCE:
                         tl.debug_barrier()
                         tl.atomic_xchg(ArrivalCounts + out_idx, 0, sem="release", scope="gpu")
@@ -816,6 +827,9 @@ def _score_tiles(
     slot = tl.load(Slots + row).to(tl.int64)
     safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
 
+    want_raw = tl.full((), 0, tl.int1)
+    raw_max_out = tl.full((), -float("inf"), tl.float32)
+    raw_sum_out = tl.full((), 0.0, tl.float32)
     if HAS_RAW_LSE:
         want_raw = tl.full((), 1, tl.int1)
         if LogprobRequested is not None:
@@ -830,8 +844,10 @@ def _score_tiles(
                 tl.where(in_vocab & (raw_clean > -float("inf")), tl.exp(raw_clean - raw_safe), 0.0),
                 0.0,
             )
-            tl.store(RawPartials + rbase + 0 * BLOCKS, raw_max)
-            tl.store(RawPartials + rbase + 1 * BLOCKS, tl.sum(raw_w, axis=0))
+            raw_max_out = raw_max
+            raw_sum_out = tl.sum(raw_w, axis=0)
+            tl.store(RawPartials + rbase + 0 * BLOCKS, raw_max_out)
+            tl.store(RawPartials + rbase + 1 * BLOCKS, raw_sum_out)
         else:
             tl.store(RawPartials + rbase + 0 * BLOCKS, -float("inf"))
             tl.store(RawPartials + rbase + 1 * BLOCKS, 0.0)
@@ -994,6 +1010,9 @@ def _score_tiles(
             tl.store(Summary + sbase + 4, bad_f)
             if HAS_CONFIDENCE:
                 tl.store(Summary + sbase + 5, tile_sum2)
+            if HAS_RAW_LSE:
+                tl.store(Summary + sbase + 6, raw_max_out)
+                tl.store(Summary + sbase + 7, raw_sum_out)
         return
 
     tl.store(Partials + pbase + 0 * BLOCKS, tile_max)
@@ -1081,6 +1100,55 @@ def _score_tiles(
                     Partials, Summary, out_idx,
                     BLOCKS=BLOCKS, PAD=SUMMARY_PAD, HAS_CONFIDENCE=HAS_CONFIDENCE, COHERENT=EMIT_GPU_FENCE,
                 )
+                if HAS_RAW_LSE:
+                    sbase = out_idx.to(tl.int64) * 32
+                    if want_raw:
+                        R_CHUNK: tl.constexpr = 512 if SUMMARY_PAD > 512 else SUMMARY_PAD
+                        rc_off = tl.arange(0, R_CHUNK)
+                        rbase_r = out_idx.to(tl.int64) * 2 * BLOCKS
+                        if BLOCKS <= R_CHUNK:
+                            in_rt = rc_off < BLOCKS
+                            if EMIT_GPU_FENCE:
+                                rmax_t = tl.load(RawPartials + rbase_r + rc_off, mask=in_rt, other=-float("inf"), cache_modifier=".cg")
+                                rsum_t = tl.load(RawPartials + rbase_r + BLOCKS + rc_off, mask=in_rt, other=0.0, cache_modifier=".cg")
+                            else:
+                                rmax_t = tl.load(RawPartials + rbase_r + rc_off, mask=in_rt, other=-float("inf"))
+                                rsum_t = tl.load(RawPartials + rbase_r + BLOCKS + rc_off, mask=in_rt, other=0.0)
+                            r_max = tl.max(rmax_t, axis=0)
+                            r_safe = tl.where((r_max == r_max) & (r_max > -float("inf")) & (r_max < float("inf")), r_max, 0.0)
+                            r_sum = tl.sum(
+                                tl.where(r_max < float("inf"), tl.where(in_rt & (rmax_t > -float("inf")), rsum_t * tl.exp(rmax_t - r_safe), 0.0), 0.0),
+                                axis=0,
+                            )
+                        else:
+                            r_max = tl.full((), -float("inf"), tl.float32)
+                            r_sum = tl.full((), 0.0, tl.float32)
+                            for rt0 in range(0, BLOCKS, R_CHUNK):
+                                rt = rt0 + rc_off
+                                in_rt = rt < BLOCKS
+                                if EMIT_GPU_FENCE:
+                                    rmax_t = tl.load(RawPartials + rbase_r + rt, mask=in_rt, other=-float("inf"), cache_modifier=".cg")
+                                    rsum_t = tl.load(RawPartials + rbase_r + BLOCKS + rt, mask=in_rt, other=0.0, cache_modifier=".cg")
+                                else:
+                                    rmax_t = tl.load(RawPartials + rbase_r + rt, mask=in_rt, other=-float("inf"))
+                                    rsum_t = tl.load(RawPartials + rbase_r + BLOCKS + rt, mask=in_rt, other=0.0)
+                                cm = tl.max(rmax_t, axis=0)
+                                cs = tl.where((cm == cm) & (cm > -float("inf")) & (cm < float("inf")), cm, 0.0)
+                                c_sum = tl.sum(
+                                    tl.where(cm < float("inf"), tl.where(in_rt & (rmax_t > -float("inf")), rsum_t * tl.exp(rmax_t - cs), 0.0), 0.0),
+                                    axis=0,
+                                )
+                                mn = tl.maximum(r_max, cm)
+                                mns = tl.where((mn == mn) & (mn > -float("inf")) & (mn < float("inf")), mn, 0.0)
+                                ap = tl.where((r_max > -float("inf")) & (mn < float("inf")), tl.exp(r_max - mns), 0.0)
+                                ac = tl.where((cm > -float("inf")) & (mn < float("inf")), tl.exp(cm - mns), 0.0)
+                                r_sum = r_sum * ap + c_sum * ac
+                                r_max = mn
+                        tl.store(Summary + sbase + 6, r_max)
+                        tl.store(Summary + sbase + 7, r_sum)
+                    else:
+                        tl.store(Summary + sbase + 6, -float("inf"))
+                        tl.store(Summary + sbase + 7, 0.0)
             if EMIT_GPU_FENCE:
                 tl.debug_barrier()
                 tl.atomic_xchg(ArrivalCounts + out_idx, 0, sem="release", scope="gpu")
@@ -4260,7 +4328,7 @@ class PreparedVocabularySoftmax:
             raise ValueError(f"active_steps must be in [0, {self.width}], got {self.active_steps}")
 
         self.apply_filters = bool(apply_filters)
-        self.fused_summary = bool(fused_summary) and not self.apply_filters and raw_lse is None
+        self.fused_summary = bool(fused_summary) and not self.apply_filters
         self.has_masses = tile_masses is not None
         self.deferred_norm = norm_stats is not None
         self.has_confidence = confidence is not None
@@ -4329,8 +4397,8 @@ class PreparedVocabularySoftmax:
         # Wave-matched SM120 tiling geometry:
         # - TC Markov (B>=2): BM=16 (B<=16) or BM=32 (B>16), BN=64, BK=min(64, pow2(rank)), 4w -> 0 spills.
         # - B=1 Markov: BLOCK=128, 8w, MARKOV_CHUNK=64 -> 253 blocks, single-pass 512-chunk reduce.
-        # - Small Target (B*W<=16, no filter): BLOCK=256, 4w -> REG=32, 7.5us at B=1.
-        # - Large Target (B*W>16, no filter): BLOCK=min(score_block, 2048), 8w -> 28.6us B=64(48) / 33.5us B=64(64).
+        # - Small Target (B*W<4, no filter): BLOCK=256, 4w -> REG=32, 7.5us at B=1.
+        # - Batched/Spec Target (B*W>=4, no filter): BLOCK=min(score_block, 2048), 8w.
         # - Filtered Target: BLOCK=256 (required by vocabulary_filter.filter_scores).
         if self._use_tc_markov:
             if tile_rows is not None and tile_rows in (16, 32, 64):
@@ -4346,7 +4414,7 @@ class PreparedVocabularySoftmax:
         elif self.markov:
             self._tc_bm = 1
             self.block = 128 if self.local >= 128 else 64
-        elif not self.apply_filters and not self.is_proposal and self.batch * self.width > 16 and self.local >= 1024:
+        elif not self.apply_filters and not self.is_proposal and self.batch * self.width >= 4 and self.local >= 1024:
             self._tc_bm = 1
             self.block = min(score_block, 2048)
         else:
@@ -5956,7 +6024,7 @@ class PreparedVocabularyBlockVerification:
             if self.scratch is None
             else self.scratch
         )
-        output = SpeculativeAcceptance.allocate(self.batch, self.width, device)
+        output = SpeculativeAcceptance.allocate_empty(self.batch, self.width, device)
         return self._execute(
             draft_probabilities=draft_probabilities,
             drafts=drafts,

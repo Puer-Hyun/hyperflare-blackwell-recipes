@@ -2239,5 +2239,65 @@ def test_triton_kernels_hygiene_and_cuda_compile_coherence():
         assert res.accepted_drafts.shape == (batch,)
 
 
+def test_fused_summary_with_raw_lse_and_launch_op_contracts(monkeypatch):
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    from ignition.components.sampling import DeviceRequestState
+
+    # 1. fused_summary stays enabled with raw_lse when apply_filters=False, disabled when apply_filters=True.
+    batch, width, vocab = 2, 2, 4096
+    state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=4)
+    logits = torch.zeros((batch, width, vocab), dtype=torch.float32)
+    probs = torch.empty_like(logits)
+    valid = torch.empty((batch, width), dtype=torch.bool)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.ones((batch,), dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    raw_lse = torch.empty((batch, width), dtype=torch.float32)
+    logprob_req = torch.tensor([1, 0, 0, 0], dtype=torch.int32)
+
+    op_fused = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, None,
+        start=0, runtime=None, session=None, coordinator=None, name="raw_lse.fused",
+        raw_lse=raw_lse, logprob_requested=logprob_req, fused_summary=True,
+    )
+    assert op_fused.fused_summary is True
+    assert op_fused.has_raw_lse is True
+    # B*W == 4 >= 4 with local >= 1024 selects wide score block (2048).
+    assert op_fused.block == 2048
+
+    op_filtered = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, None,
+        start=0, runtime=None, session=None, coordinator=None, name="raw_lse.filtered",
+        raw_lse=raw_lse, apply_filters=True, fused_summary=True,
+    )
+    assert op_filtered.fused_summary is False
+    assert op_filtered.block == vs._DEFAULT_BLOCK
+
+    # B*W == 3 < 4 stays on default 256-wide block.
+    small_logits = torch.zeros((1, 3, vocab), dtype=torch.float32)
+    op_small = vs.PreparedVocabularySoftmax(
+        small_logits, torch.empty_like(small_logits), torch.empty((1, 3), dtype=torch.bool),
+        state, torch.zeros((1,), dtype=torch.int32), torch.ones((1,), dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int32), None,
+        start=0, runtime=None, session=None, coordinator=None, name="raw_lse.small",
+        raw_lse=torch.empty((1, 3), dtype=torch.float32), fused_summary=True,
+    )
+    assert op_small.fused_summary is True
+    assert op_small.block == vs._DEFAULT_BLOCK
+
+    # 2. _launch_op falls back cleanly to Triton JIT when op.compiled is None outside compilation.
+    invoked: list[tuple[object, tuple, dict]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _run(*args, **kwargs):
+                invoked.append((grid, args, kwargs))
+            return _run
+
+    fake_op = SimpleNamespace(kernel=_FakeKernel(), compiled=None, grid=(4,), options={"num_warps": 4})
+    vs._launch_op(fake_op, (1, 2))
+    assert invoked == [((4,), (1, 2), {"num_warps": 4})]
+
+
 if __name__ == "__main__":
     _run_interpreter_checks()

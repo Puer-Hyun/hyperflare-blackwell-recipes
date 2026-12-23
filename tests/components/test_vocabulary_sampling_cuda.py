@@ -1464,3 +1464,63 @@ def test_greedy_draft_functional_run_step_penalties_grammar_and_invalid_cudagrap
         graph.reset()
 
 
+@pytest.mark.parametrize("vocab", [1024, 8192])
+def test_fused_summary_raw_lse_parity_and_logprob_gate(vocab: int):
+    device = torch.device("cuda")
+    batch, width = 2, 2
+    gen = torch.Generator(device="cpu").manual_seed(777 + vocab)
+    logits = (torch.randn((batch, width, vocab), generator=gen, dtype=torch.float32) * 1.5).to(device)
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=4)
+    state.status.fill_(RUNNING)
+    state.generation.fill_(1)
+    state.parameters.copy_(torch.tensor([0.8, 1.0, 0.0, 1.0, 0.0, 0.0], device=device))
+    state.top_k.fill_(-1)
+    slots = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    gens = torch.tensor([1, 1], dtype=torch.int64, device=device)
+    live = torch.tensor([batch], dtype=torch.int32, device=device)
+    logprob_req = torch.tensor([1, 0, 0, 0], dtype=torch.int32, device=device)
+
+    results = {}
+    for fused in (False, True):
+        probs = torch.empty_like(logits)
+        valid = torch.empty((batch, width), dtype=torch.bool, device=device)
+        raw_lse = torch.full((batch, width), -123.0, dtype=torch.float32, device=device)
+        op = PreparedVocabularySoftmax(
+            logits, probs, valid, state, slots, gens, live, None,
+            start=0, runtime=None, session=None, coordinator=None,
+            name=f"raw_lse_v{vocab}_f{int(fused)}",
+            raw_lse=raw_lse, logprob_requested=logprob_req, fused_summary=fused,
+        )
+        assert op.fused_summary is fused
+        if vocab == 1024:
+            assert op.blocks == 1
+        else:
+            assert op.blocks > 1
+        op.prepare()
+        op()
+        torch.cuda.synchronize()
+        results[fused] = (probs.clone(), valid.clone(), raw_lse.clone())
+        if fused:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                op()
+            try:
+                for _ in range(3):
+                    probs.zero_()
+                    raw_lse.fill_(-99.0)
+                    g.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(probs, results[True][0], rtol=0.0, atol=0.0)
+                torch.testing.assert_close(raw_lse, results[True][2], rtol=0.0, atol=0.0)
+            finally:
+                g.reset()
+
+    torch.testing.assert_close(results[True][0], results[False][0], rtol=1e-5, atol=1e-5)
+    assert torch.equal(results[True][1], results[False][1])
+    torch.testing.assert_close(results[True][2], results[False][2], rtol=1e-5, atol=1e-5)
+    # Row 0 requested logprobs -> matches exact logsumexp; Row 1 not requested -> 0.0.
+    expected_lse0 = torch.logsumexp(logits[0].float(), dim=-1)
+    torch.testing.assert_close(results[True][2][0], expected_lse0, rtol=1e-5, atol=1e-5)
+    assert torch.equal(results[True][2][1], torch.zeros((width,), dtype=torch.float32, device=device))
+
+
