@@ -55,7 +55,14 @@ from ignition.components.grammar_delivery import publish_single_token_grammar_pr
 from ignition.components.state import save_hidden
 from ignition.preparation.aot import CompiledStage, StageTensorSpec
 
+from b12x.quantization import mxfp8
+
 from hyperflare_recipes.components.collectives import PendingReduceScatter
+from hyperflare_recipes.components.persistent_decode import (
+    EPILOGUE_COLLAPSE_FINAL_NORM,
+    EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED,
+    EPILOGUE_FUSED_NEXT_PRE_ATTN,
+)
 from hyperflare_recipes.components.deepseek_vision import (
     PreparedVisionGeneration,
     _mlp_with,
@@ -608,6 +615,7 @@ class _CarryLayout:
     has_deferred5: bool
     qkv_dense_layout: tuple | None
     device: torch.device
+    has_persistent_norm: bool = False
 
     @property
     def tensor_count(self) -> int:
@@ -616,7 +624,21 @@ class _CarryLayout:
             count += 3  # mlp_out, post, comb
         if self.has_deferred5:
             count += 1  # shared_out
+        if self.has_persistent_norm:
+            count += 1  # next_y_norm
+        if self.qkv_dense_layout is not None:
+            count += 3  # next_y_fp8, next_y_sf_rows, next_y_sf_mma
         return count
+
+    @property
+    def schema_key(self) -> tuple:
+        return (
+            self.tensor_count,
+            self.has_mhc4,
+            self.has_deferred5,
+            self.has_persistent_norm,
+            self.qkv_dense_layout,
+        )
 
     def specs(self) -> tuple[StageTensorSpec, ...]:
         d, t, h = self.device, self.tokens, self.hidden
@@ -634,6 +656,17 @@ class _CarryLayout:
             )
         if self.has_deferred5:
             out.append(StageTensorSpec((t, h), torch.bfloat16, d))
+        if self.has_persistent_norm:
+            out.append(StageTensorSpec((t, h), torch.bfloat16, d))
+        if self.qkv_dense_layout is not None:
+            vals_shape, rows_shape, mma_shape = self.qkv_dense_layout
+            out.extend(
+                (
+                    StageTensorSpec(tuple(vals_shape), torch.float8_e4m3fn, d),
+                    StageTensorSpec(tuple(rows_shape), torch.uint8, d),
+                    StageTensorSpec(tuple(mma_shape), torch.uint8, d),
+                )
+            )
         return tuple(out)
 
     def allocate(self, device: torch.device | None = None) -> tuple[torch.Tensor, ...]:
@@ -653,6 +686,18 @@ class _CarryLayout:
             )
         if self.has_deferred5:
             out.append(torch.empty((t, h), dtype=torch.bfloat16, device=d))
+        if self.has_persistent_norm:
+            out.append(torch.empty((t, h), dtype=torch.bfloat16, device=d))
+        if self.qkv_dense_layout is not None:
+            vals_shape, rows_shape, mma_shape = self.qkv_dense_layout
+            mma_alloc = torch.zeros if (t % 128) != 0 else torch.empty
+            out.extend(
+                (
+                    torch.empty(tuple(vals_shape), dtype=torch.float8_e4m3fn, device=d),
+                    torch.empty(tuple(rows_shape), dtype=torch.uint8, device=d),
+                    mma_alloc(tuple(mma_shape), dtype=torch.uint8, device=d),
+                )
+            )
         return tuple(out)
 
 
@@ -667,6 +712,14 @@ def _carry_fields(bundle: tuple[torch.Tensor, ...], layout: _CarryLayout) -> dic
     if layout.has_deferred5:
         fields["shared_out"] = bundle[cur]
         cur += 1
+    if layout.has_persistent_norm:
+        fields["next_y_norm"] = bundle[cur]
+        cur += 1
+    if layout.qkv_dense_layout is not None:
+        fields["next_y_fp8"] = bundle[cur]
+        fields["next_y_sf_rows"] = bundle[cur + 1]
+        fields["next_y_sf_mma"] = bundle[cur + 2]
+        cur += 3
     return fields
 
 
@@ -676,6 +729,16 @@ def _unpack_incoming_from_carry(
     f = _carry_fields(bundle, layout)
     if mode == "single":
         return (f["residual"],), f["pre_mix"]
+    if mode == "persistent_bf16":
+        return (f["residual"], f["next_y_norm"]), f["pre_mix"]
+    if mode == "persistent_mxfp8":
+        return (
+            f["residual"],
+            f["next_y_norm"],
+            f["next_y_fp8"],
+            f["next_y_sf_rows"],
+            f["next_y_sf_mma"],
+        ), f["pre_mix"]
     if mode == "mhc4":
         return (f["mlp_out"], f["residual"], f["post"], f["comb"]), f["pre_mix"]
     if mode == "deferred5":
@@ -697,7 +760,31 @@ def _store_outgoing_to_carry(
         (res,) = incoming
         if res is not f["residual"]:
             f["residual"].copy_(res)
-        if next_mix is not f["pre_mix"]:
+        if next_mix is not None and next_mix is not f["pre_mix"]:
+            f["pre_mix"].copy_(next_mix)
+        return
+    if mode == "persistent_bf16":
+        res, next_y_norm = incoming
+        if res is not f["residual"]:
+            f["residual"].copy_(res)
+        if next_y_norm is not f["next_y_norm"]:
+            f["next_y_norm"].copy_(next_y_norm)
+        if next_mix is not None and next_mix is not f["pre_mix"]:
+            f["pre_mix"].copy_(next_mix)
+        return
+    if mode == "persistent_mxfp8":
+        res, next_y_norm, next_y_fp8, next_y_sf_rows, next_y_sf_mma = incoming
+        if res is not f["residual"]:
+            f["residual"].copy_(res)
+        if next_y_norm is not f["next_y_norm"]:
+            f["next_y_norm"].copy_(next_y_norm)
+        if next_y_fp8 is not f["next_y_fp8"]:
+            f["next_y_fp8"].copy_(next_y_fp8)
+        if next_y_sf_rows is not f["next_y_sf_rows"]:
+            f["next_y_sf_rows"].copy_(next_y_sf_rows)
+        if next_y_sf_mma is not f["next_y_sf_mma"]:
+            f["next_y_sf_mma"].copy_(next_y_sf_mma)
+        if next_mix is not None and next_mix is not f["pre_mix"]:
             f["pre_mix"].copy_(next_mix)
         return
     if mode == "mhc4":
@@ -742,6 +829,15 @@ def _store_outgoing_to_carry(
 
 def _layer_out_mode(layer) -> str:
     """Return static carry output mode emitted by a non-row-shard ``PreparedLayer``."""
+    pd = getattr(layer, "persistent_decode", None)
+    if pd is not None:
+        if pd.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN:
+            return "persistent_mxfp8" if pd.emit_next_mxfp8 else "persistent_bf16"
+        if pd.epilogue_mode == EPILOGUE_COLLAPSE_FINAL_NORM:
+            return "persistent_final"
+        if pd.epilogue_mode == EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED:
+            return "persistent_final_draft"
+        return "single"
     if getattr(layer, "defer_mlp_reduce", False):
         if getattr(layer, "ffn_fused_mhc", None) is not None:
             if getattr(layer, "defer_ffn_sinkhorn", False):
@@ -815,6 +911,43 @@ def _mhc_sig(mhc) -> tuple:
     )
 
 
+def _persistent_decode_sig(pd) -> tuple:
+    if pd is None:
+        return ("none",)
+    return (
+        type(pd).__name__,
+        pd.backend,
+        pd.epilogue_mode,
+        bool(pd.write_stream_mean),
+        bool(pd.emit_next_mxfp8),
+        bool(pd.has_attn_fn),
+        bool(pd.run_ffn_fn),
+        bool(pd.csf_inline),
+        pd.weight_pack,
+        pd.wire_mode,
+        bool(pd.has_valid_tokens),
+        bool(pd.has_image_bias),
+        bool(pd.has_token_scale),
+        int(pd.shared_inter),
+        int(pd.local_groups),
+        pd.p8_input_mode,
+        int(pd.rp2_stride),
+        bool(pd.fp16_route_output),
+    )
+
+
+def _prev_layer_captures_aux(decoder, idx: int) -> bool:
+    if idx <= 0 or idx not in decoder.aux_layers:
+        return False
+    prev_pd = getattr(decoder.layers[idx - 1], "persistent_decode", None)
+    return bool(prev_pd is not None and prev_pd.write_stream_mean)
+
+
+def _layer_produces_stream_mean_aux(decoder, idx: int) -> bool:
+    pd = getattr(decoder.layers[idx], "persistent_decode", None)
+    return bool(pd is not None and pd.write_stream_mean and (idx + 1) in decoder.aux_layers)
+
+
 def _attention_sig(attn) -> tuple:
     if attn is None:
         return ("none",)
@@ -881,6 +1014,7 @@ def _layer_structural_signature(
     out_mode: str,
     is_aux: bool = False,
     is_deferred_aux: bool = False,
+    is_stream_mean_aux_out: bool = False,
     is_verify_r2_comp: bool = False,
     has_staging: bool = False,
     has_suffix_live: bool = False,
@@ -999,11 +1133,15 @@ def _layer_structural_signature(
         getattr(layer, "attn_quantizer_plan", None) is not None,
         bool(getattr(layer, "attn_hc_emit_mxfp8", False)),
         _mhc_sig(getattr(layer, "attention_hc", None)),
+        _mhc_sig(getattr(layer, "attn_sinkhorn_hc", None)),
         _mhc_sig(getattr(layer, "ffn_hc", None)),
+        bool(getattr(layer, "persistent_incoming", False)),
+        _persistent_decode_sig(getattr(layer, "persistent_decode", None)),
         _attention_sig(getattr(layer, "attention", None)),
         experts_sig,
         bool(is_aux),
         bool(is_deferred_aux),
+        bool(is_stream_mean_aux_out),
         bool(is_verify_r2_comp),
         bool(has_staging),
         bool(has_suffix_live),
@@ -1282,11 +1420,27 @@ def _run_decoder_prologue_and_l0(
         or getattr(layer0, "engram_side_stage2", None) is not None
     ) else None
     l0_s1_handoff = [] if getattr(layer0, "engram_side_stage1", None) is not None else None
+    l0_stream_mean_handoff = [] if (has_aux and _layer_produces_stream_mean_aux(decoder, 0)) else None
     l0_kw: dict[str, object] = {}
     if hoisted_l0_engram is not None:
         l0_kw["prelaunched_engram_side"] = hoisted_l0_engram
     if mma_pads is not None:
         l0_kw["mma_pads"] = mma_pads
+    if l0_stream_mean_handoff is not None:
+        l0_kw["stream_mean_handoff"] = l0_stream_mean_handoff
+    if getattr(layer0, "persistent_decode", None) is not None:
+        f_a = _carry_fields(carry_a, carry_layout)
+        pd_out: dict[str, torch.Tensor | None] = {
+            "out_resid": f_a["residual"],
+            "out_pre_mix": f_a["pre_mix"],
+        }
+        if l0_out_mode in ("persistent_bf16", "persistent_mxfp8"):
+            pd_out["out_y_norm"] = f_a["next_y_norm"]
+        if l0_out_mode == "persistent_mxfp8":
+            pd_out["out_y_fp8"] = f_a["next_y_fp8"]
+            pd_out["out_y_sf_rows"] = f_a["next_y_sf_rows"]
+            pd_out["out_y_sf_mma"] = f_a["next_y_sf_mma"]
+        l0_kw["persistent_out"] = pd_out
 
     incoming, pre_mix, _, _ = layer0(
         incoming,
@@ -1343,6 +1497,8 @@ def _run_decoder_prologue_and_l0(
             aux_tensors = (torch.empty((n_aux, tokens, 4, hid), dtype=torch.bfloat16, device=dev),)
         else:
             aux_tensors = (torch.empty((n_aux, tokens, hid), dtype=torch.bfloat16, device=dev),)
+        if l0_stream_mean_handoff:
+            aux_tensors[0][decoder.aux_layers.index(1)].copy_(l0_stream_mean_handoff[0])
 
     eng_s1_by_cons: dict[int, torch.Tensor] = {}
     for prod_idx, cons_idx in sorted(s1_prod_to_cons.items()):
@@ -1392,7 +1548,16 @@ def _assemble_decoder_tail_outputs(
     commit_table_requests: bool = True,
 ):
     """Run final collapse + norm + LM head + auxiliary assembly (matches ``PreparedDecoder.__call__``)."""
-    (residual,) = incoming
+    last_pd = getattr(decoder.layers[-1], "persistent_decode", None)
+    if (
+        last_pd is not None
+        and last_pd.epilogue_mode in (EPILOGUE_FUSED_NEXT_PRE_ATTN, EPILOGUE_COLLAPSE_FINAL_NORM)
+        and len(incoming) == 2
+    ):
+        residual, precomputed_hidden = incoming
+    else:
+        (residual,) = incoming
+        precomputed_hidden = None
     auxiliary = None
     if aux_buf is not None:
         num_aux = len(decoder.aux_layers)
@@ -1408,9 +1573,12 @@ def _assemble_decoder_tail_outputs(
 
     samples = metadata.sample_indices
     eps = decoder.weights.config.text["rms_norm_eps"]
-    hidden = _collapse_and_normalize(
-        residual, pre_mix, decoder.weights.norm, eps, samples=None if decoder.compact_head else samples
-    )
+    if precomputed_hidden is not None:
+        hidden = precomputed_hidden if decoder.compact_head else precomputed_hidden[samples]
+    else:
+        hidden = _collapse_and_normalize(
+            residual, pre_mix, decoder.weights.norm, eps, samples=None if decoder.compact_head else samples
+        )
     logits = decoder.head(
         hidden, row_indices=samples if (decoder.compact_head and not decoder.compact_logits) else None
     )
@@ -1709,6 +1877,7 @@ class _StandardLayerStage:
         has_engram_s1_out: bool,
         has_engram_proj_out: bool,
         has_boundary_in: bool = False,
+        is_stream_mean_aux_out: bool = False,
     ):
         self.layer = layer
         self.carry_layout = carry_layout
@@ -1724,6 +1893,7 @@ class _StandardLayerStage:
         self.mma_pads_count = int(mma_pads_count)
         self.is_aux = bool(is_aux)
         self.is_deferred_aux = bool(is_deferred_aux)
+        self.is_stream_mean_aux_out = bool(is_stream_mean_aux_out)
         self.fused_feedback = bool(fused_feedback)
         self.has_suffix_live = bool(has_suffix_live)
         self.is_verify_r2_comp = bool(is_verify_r2_comp)
@@ -1779,11 +1949,18 @@ class _StandardLayerStage:
             mma_pads = self.mma_pads_const
 
         aux_dst = None
+        stream_mean_aux_dst = None
         suffix_live = None
         if self.is_aux:
             aux_dst = args[pos]
             pos += 1
             if self.has_suffix_live:
+                suffix_live = args[pos]
+                pos += 1
+        if self.is_stream_mean_aux_out:
+            stream_mean_aux_dst = args[pos]
+            pos += 1
+            if self.has_suffix_live and not self.is_aux:
                 suffix_live = args[pos]
                 pos += 1
 
@@ -1820,14 +1997,37 @@ class _StandardLayerStage:
             aux_dst.copy_(feedback)
 
         residual_handoff = [] if (self.is_aux and self.is_deferred_aux) else None
+        stream_mean_handoff = [] if self.is_stream_mean_aux_out else None
         engram_handoff = [] if self.has_engram_proj_out else None
         engram_stage1_handoff = [] if self.has_engram_s1_out else None
 
         layer_kw: dict[str, object] = {}
         if residual_handoff is not None:
             layer_kw["residual_handoff"] = residual_handoff
+        if stream_mean_handoff is not None:
+            layer_kw["stream_mean_handoff"] = stream_mean_handoff
         if mma_pads is not None:
             layer_kw["mma_pads"] = mma_pads
+        if getattr(self.layer, "persistent_decode", None) is not None:
+            f_dst = _carry_fields(dst_bundle, cl)
+            pd_out: dict[str, torch.Tensor | None] = {
+                "out_resid": f_dst["residual"],
+                "out_pre_mix": f_dst["pre_mix"],
+            }
+            if self.out_mode in ("persistent_bf16", "persistent_mxfp8"):
+                pd_out["out_y_norm"] = f_dst["next_y_norm"]
+            if self.out_mode == "persistent_mxfp8":
+                pd_out["out_y_fp8"] = f_dst["next_y_fp8"]
+                pd_out["out_y_sf_rows"] = f_dst["next_y_sf_rows"]
+                pd_out["out_y_sf_mma"] = f_dst["next_y_sf_mma"]
+            if (
+                self.is_stream_mean_aux_out
+                and stream_mean_aux_dst is not None
+                and suffix_live is None
+                and stream_mean_aux_dst.is_contiguous()
+            ):
+                pd_out["out_stream_mean"] = stream_mean_aux_dst
+            layer_kw["persistent_out"] = pd_out
 
         out_incoming, out_mix, record, new_selection = self.layer(
             incoming,
@@ -1853,6 +2053,13 @@ class _StandardLayerStage:
             if suffix_live is not None:
                 feedback = torch.where(suffix_live[:, None], feedback, 0)
             aux_dst.copy_(feedback)
+
+        if self.is_stream_mean_aux_out and stream_mean_handoff and stream_mean_aux_dst is not None:
+            sm_fb = stream_mean_handoff[0]
+            if suffix_live is not None:
+                sm_fb = torch.where(suffix_live[:, None], sm_fb, 0)
+            if sm_fb is not stream_mean_aux_dst:
+                stream_mean_aux_dst.copy_(sm_fb)
 
         if self.has_selection and new_selection is not None:
             new_sel, new_cands, new_counts = new_selection
@@ -1885,19 +2092,30 @@ def _infer_standard_carry_layout(
 ) -> _CarryLayout:
     has_mhc4 = False
     has_deferred5 = False
+    has_persistent_norm = False
+    has_persistent_mxfp8 = False
     for layer in layers[:-1]:
         mode = _layer_out_mode(layer)
         if mode == "mhc4":
             has_mhc4 = True
         elif mode in ("deferred5", "deferred3"):
             has_deferred5 = True
+        elif mode == "persistent_bf16":
+            has_persistent_norm = True
+        elif mode == "persistent_mxfp8":
+            has_persistent_norm = True
+            has_persistent_mxfp8 = True
+    qkv_dense_layout = (
+        mxfp8.dense_rows_storage_shapes(int(tokens), int(hidden)) if has_persistent_mxfp8 else None
+    )
     return _CarryLayout(
         tokens=int(tokens),
         hidden=int(hidden),
         has_mhc4=has_mhc4,
         has_deferred5=has_deferred5,
-        qkv_dense_layout=None,
+        qkv_dense_layout=qkv_dense_layout,
         device=device,
+        has_persistent_norm=has_persistent_norm,
     )
 
 
@@ -1973,8 +2191,11 @@ def _build_standard_body_stages(
         use_boundary_in = (pos_idx == 0 and first_has_boundary_slot is not None)
         in_mode = "single" if use_boundary_in else prev_out_mode
         out_mode = _layer_out_mode(layer)
-        is_aux = idx in decoder.aux_layers
-        in_len_not_one = (not use_boundary_in) and (in_mode != "single")
+        is_aux = (idx in decoder.aux_layers) and not _prev_layer_captures_aux(decoder, idx)
+        is_stream_mean_aux_out = bool(aux_slot is not None and _layer_produces_stream_mean_aux(decoder, idx))
+        in_len_not_one = (not use_boundary_in) and (
+            in_mode not in ("single", "persistent_bf16", "persistent_mxfp8")
+        )
         is_deferred_aux = bool(is_aux and in_len_not_one)
         is_verify_r2_comp = idx in comp_map and comp_rec_slot is not None
 
@@ -2022,6 +2243,13 @@ def _build_standard_body_stages(
             if suffix_live_slot is not None:
                 reads.append(suffix_live_slot)
                 example_args.append(suffix_live_spec)
+        if is_stream_mean_aux_out and aux_slot is not None and aux_slice_spec is not None:
+            col_next = decoder.aux_layers.index(idx + 1)
+            reads.append((aux_slot, col_next))
+            example_args.append(aux_slice_spec)
+            if suffix_live_slot is not None and not is_aux:
+                reads.append(suffix_live_slot)
+                example_args.append(suffix_live_spec)
         if is_verify_r2_comp:
             reads.append((comp_rec_slot, comp_map[idx]))
             example_args.extend(comp_rec_slice_specs)
@@ -2053,9 +2281,10 @@ def _build_standard_body_stages(
             out_mode=out_mode,
             is_aux=is_aux,
             is_deferred_aux=is_deferred_aux,
+            is_stream_mean_aux_out=is_stream_mean_aux_out,
             is_verify_r2_comp=is_verify_r2_comp,
             has_staging=staging_slot is not None,
-            has_suffix_live=(is_aux and suffix_live_slot is not None),
+            has_suffix_live=((is_aux or is_stream_mean_aux_out) and suffix_live_slot is not None),
             has_engram_proj_in=has_eng_proj_in,
             has_engram_s1_in=has_eng_s1_in,
             has_engram_s1_out=has_eng_s1_out,
@@ -2066,7 +2295,7 @@ def _build_standard_body_stages(
             bool(use_boundary_in),
             bool(has_candidates),
             int(candidate_width if has_candidates else 0),
-            carry_layout.tensor_count,
+            carry_layout.schema_key,
             int(meta_layout.max_query_tokens),
             int(geom_layout.window_page_size),
             meta_layout.has_steering_scale,
@@ -2076,7 +2305,7 @@ def _build_standard_body_stages(
             len(mma_pad_specs),
             bool(getattr(decoder, "fused_feedback", False)),
         )
-        role = _layer_role_label(layer, is_aux=is_aux, has_next_wg=False, row_shard=False)
+        role = _layer_role_label(layer, is_aux=(is_aux or is_stream_mean_aux_out), has_next_wg=False, row_shard=False)
         stage_key = f"{key_prefix}_{role}_{_short_sig_tag(sig)}"
         ns_exclude = _stage_namespace_exclude((layer,), base_exclude=base_exclude)
 
@@ -2098,8 +2327,9 @@ def _build_standard_body_stages(
                     mma_pads_count=len(mma_pad_specs),
                     is_aux=is_aux,
                     is_deferred_aux=is_deferred_aux,
+                    is_stream_mean_aux_out=is_stream_mean_aux_out,
                     fused_feedback=bool(decoder.fused_feedback),
-                    has_suffix_live=(is_aux and suffix_live_slot is not None),
+                    has_suffix_live=((is_aux or is_stream_mean_aux_out) and suffix_live_slot is not None),
                     is_verify_r2_comp=is_verify_r2_comp,
                     has_engram_proj_in=has_eng_proj_in,
                     has_engram_s1_in=has_eng_s1_in,
@@ -3432,8 +3662,10 @@ def _build_verify_or_packed_stages(
     stages.extend(body_stages)
 
     last_idx = len(decoder.layers) - 1
-    l39_is_aux = last_idx in decoder.aux_layers
-    l39_is_deferred_aux = bool(l39_is_aux and last_in_mode != "single")
+    l39_is_aux = (last_idx in decoder.aux_layers) and not _prev_layer_captures_aux(decoder, last_idx)
+    l39_is_deferred_aux = bool(
+        l39_is_aux and last_in_mode not in ("single", "persistent_bf16", "persistent_mxfp8")
+    )
     tail_src_slot = ("carry_a", "carry_b")[parity]
     tail_reads: list[str] = ["verify_head", "prop_verify", tail_src_slot, "meta", "geom"]
     tail_specs: list[StageTensorSpec] = []
@@ -3872,7 +4104,16 @@ class _GenerationTailStage:
                 fb = torch.where(suffix_live[:, None], fb, 0)
             aux_buf[col].copy_(fb)
 
-        (residual,) = incoming
+        last_pd = getattr(self.last_layer, "persistent_decode", None)
+        if (
+            last_pd is not None
+            and last_pd.epilogue_mode in (EPILOGUE_FUSED_NEXT_PRE_ATTN, EPILOGUE_COLLAPSE_FINAL_NORM)
+            and len(incoming) == 2
+        ):
+            residual, precomputed_hidden = incoming
+        else:
+            (residual,) = incoming
+            precomputed_hidden = None
         auxiliary = None
         if aux_buf is not None:
             num_aux = len(self.aux_layers)
@@ -3887,9 +4128,12 @@ class _GenerationTailStage:
                 auxiliary = torch.cat([aux_buf[c] for c in range(num_aux)], dim=1).to(torch.bfloat16)
 
         samples = metadata.sample_indices
-        hidden = _collapse_and_normalize(
-            residual, pre_mix, self.norm_weight, self.rms_norm_eps, samples=None if self.compact_head else samples
-        )
+        if precomputed_hidden is not None:
+            hidden = precomputed_hidden if self.compact_head else precomputed_hidden[samples]
+        else:
+            hidden = _collapse_and_normalize(
+                residual, pre_mix, self.norm_weight, self.rms_norm_eps, samples=None if self.compact_head else samples
+            )
         logits = self.head(
             hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None
         )
@@ -4077,8 +4321,10 @@ def _suffix128_boundary_writes_and_stages(
     )
 
     last_idx = len(decoder.layers) - 1
-    l39_is_aux = last_idx in decoder.aux_layers
-    l39_is_deferred_aux = bool(l39_is_aux and last_in_mode != "single")
+    l39_is_aux = (last_idx in decoder.aux_layers) and not _prev_layer_captures_aux(decoder, last_idx)
+    l39_is_deferred_aux = bool(
+        l39_is_aux and last_in_mode not in ("single", "persistent_bf16", "persistent_mxfp8")
+    )
     tail_src_slot = ("s_carry_a", "s_carry_b")[parity]
     tail_reads: list[str] = [tail_src_slot, "s_meta", "s_geom"]
     tail_specs: list[StageTensorSpec] = [
@@ -4526,8 +4772,10 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
         stages.extend(body_stages)
 
         last_idx = len(decoder.layers) - 1
-        l39_is_aux = last_idx in decoder.aux_layers
-        l39_is_deferred_aux = bool(l39_is_aux and last_in_mode != "single")
+        l39_is_aux = (last_idx in decoder.aux_layers) and not _prev_layer_captures_aux(decoder, last_idx)
+        l39_is_deferred_aux = bool(
+            l39_is_aux and last_in_mode not in ("single", "persistent_bf16", "persistent_mxfp8")
+        )
         tail_src = ("carry_a", "carry_b")[parity]
         tail_reads = [tail_src, "meta", "geom"]
         tail_specs = [*carry_layout.specs(), *self._meta_layout.specs(), *self._geom_layout.specs()]
