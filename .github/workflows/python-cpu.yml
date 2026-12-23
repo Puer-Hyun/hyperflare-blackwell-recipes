@@ -174,6 +174,7 @@ jobs:
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_vocabulary_filter.py \
             tests/components/test_vocabulary_nvfp4_scale_search.py \
+            tests/components/test_shortlist_topk.py \
             tests/components/test_vocabulary_sampling_contracts.py \
             tests/components/test_vocabulary_topk.py \
             tests/components/test_grammar_delivery_wiring.py \
@@ -184,11 +185,13 @@ jobs:
             tests/components/test_paged_nvfp4_contracts.py \
             tests/components/test_pin_sparse_index_planes.py \
             tests/components/test_dual_stream_overlap_ordering.py \
+            tests/components/test_shared_expert_schedule_tuning.py \
             tests/components/test_external_stream_anchoring.py \
             tests/components/test_side_streams.py \
             tests/components/test_host_embedding.py \
             tests/components/test_ds41_canonical_presplit.py \
             tests/components/test_w4a8_canonical_presplit_fleet.py \
+            tests/components/test_decode_gemv.py \
             tests/components/test_dense_epilogues_wiring.py \
             tests/components/test_deepseek_vision_state.py \
             tests/components/test_weight_gather_and_vision_staging.py \
@@ -199,6 +202,8 @@ jobs:
             tests/components/test_persistent_splitk_flags.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
+            tests/components/test_inkling2_router_vec_residual_sm121.py \
+            tests/components/test_hyperconnection_tuning_contracts.py \
             tests/components/test_image_sliding_attention.py \
             tests/components/test_tether.py \
             tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \
@@ -226,10 +231,10 @@ jobs:
           export HF_HOME="$test_home/hf"
           export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
           # Template tests use FLARE_TEST_TEMPLATE_DIR when provided and skip missing fixtures otherwise.
-          # Five parametrizations require canonical template bytes that are not available offline:
+          # Six parametrizations require canonical template bytes that are not available offline:
           # - Muse Spark has no prepared fixture in the offline template bundle.
           # - Nemotron Super's patch is absent from the pinned fixture generator.
-          # - Qwen3.5 dense, Qwen3.5-0.8B, and OvisOCR3 patches are absent from the pinned fixture generator.
+          # - Qwen3.5 dense, Qwen3.5-0.8B, OvisOCR3, and GLM-5.4 patches are absent from the pinned fixture generator.
           .venv/bin/python -m pytest tests/preparation \
             --ignore-glob="*_cuda.py" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[muse_spark/chat_template.patch.json]" \
@@ -237,6 +242,7 @@ jobs:
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[qwen38_dense/chat_template.qwen35.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[qwen38_dense/chat_template.qwen35_08b.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[ovis_ocr3/chat_template.patch.json]" \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[glm54/chat_template.patch.json]" \
             -q -ra
       - name: Run CPU recipe contract tests
         env:
@@ -254,6 +260,7 @@ jobs:
             tests/recipes/test_glm53_steering_sidecar.py \
             tests/recipes/test_glm53_weights.py \
             tests/recipes/test_glm53_row_shard_prefill.py \
+            tests/recipes/test_glm54_recipe.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
             tests/recipes/test_deepseek41_moe_sm_reservation.py \
             tests/recipes/test_deepseek41_scratch.py \
@@ -291,6 +298,7 @@ jobs:
             tests/frontend/test_gemma4_images.py \
             tests/recipes/nemotron_h/test_config.py \
             tests/recipes/nemotron_h/test_litetree_contracts.py \
+            tests/recipes/nemotron_h/test_overlap_tuning.py \
             tests/recipes/test_kimi3_preparation.py \
             tests/recipes/test_muse_spark_preparation.py \
             tests/recipes/test_qwen4_tether.py \
