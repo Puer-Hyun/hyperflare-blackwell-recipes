@@ -731,7 +731,10 @@ def test_prepared_layer_w4a8_dense_and_csf_parity_tp1(
         num_experts=num_experts,
         use_csf=use_csf,
         with_vision_correction=with_vision_and_valid,
-        separated_router=(tokens >= 64),
+        # MidM (tokens > 8) runs native MXFP8 E4M3 wo_a QMMA while non-persistent reference
+        # stays in BF16 until M >= 64; separate router margins for MidM so ~1% FP8 wo_a
+        # rounding does not flip near-tie synthetic Gaussian top-k experts.
+        separated_router=(tokens > 8),
     )
     batch = min(tokens, 4)
     md = _make_decode_metadata(

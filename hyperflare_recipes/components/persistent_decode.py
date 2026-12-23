@@ -180,7 +180,6 @@ class PersistentDecodePlanConfig:
     """Execution config for persistent decode plans."""
 
     transport: str = "bypass"  # "bypass" | "oneshot" | "rsag"
-    use_tma_weights: bool = False
     use_pdl: bool = True
     p8_fc1_warps: int = 4
     p8_fc1_stages: int = 2
@@ -188,7 +187,6 @@ class PersistentDecodePlanConfig:
 
 _PLAN_KNOBS = (
     Knob(name="transport", values=("bypass", "oneshot", "rsag"), binding=ParameterBinding.COMPILE),
-    Knob(name="use_tma_weights", values=(False, True), binding=ParameterBinding.COMPILE),
     Knob(name="use_pdl", values=(True, False), binding=ParameterBinding.COMPILE),
     Knob(name="p8_fc1_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
     Knob(name="p8_fc1_stages", values=(2, 3), binding=ParameterBinding.COMPILE),
@@ -202,7 +200,6 @@ def _encode_plan_query(query: PersistentDecodePlanQuery) -> dict[str, object]:
 def _encode_plan_config(config: PersistentDecodePlanConfig) -> dict[str, object]:
     return {
         "transport": str(config.transport),
-        "use_tma_weights": bool(config.use_tma_weights),
         "use_pdl": bool(config.use_pdl),
         "p8_fc1_warps": int(config.p8_fc1_warps),
         "p8_fc1_stages": int(config.p8_fc1_stages),
@@ -212,7 +209,6 @@ def _encode_plan_config(config: PersistentDecodePlanConfig) -> dict[str, object]
 def _decode_plan_config(payload: FrozenMapping) -> PersistentDecodePlanConfig:
     return PersistentDecodePlanConfig(
         transport=str(payload["transport"]),
-        use_tma_weights=bool(payload["use_tma_weights"]),
         use_pdl=bool(payload["use_pdl"]),
         p8_fc1_warps=int(payload["p8_fc1_warps"]),
         p8_fc1_stages=int(payload["p8_fc1_stages"]),
@@ -250,7 +246,6 @@ def _default_plan_config(query: PersistentDecodePlanQuery, _device=None) -> Pers
     p8_warps = 8 if (query.backend == "trellismx_p8" and query.p8_input_mode == "rp2") else 4
     return PersistentDecodePlanConfig(
         transport=transport,
-        use_tma_weights=False,
         use_pdl=True,
         p8_fc1_warps=p8_warps,
         p8_fc1_stages=2,
@@ -264,7 +259,6 @@ def _plan_parameter_space(query: PersistentDecodePlanQuery, device=None) -> Para
         _PLAN_KNOBS,
         values={
             "transport": (cfg.transport,),
-            "use_tma_weights": (cfg.use_tma_weights,),
             "use_pdl": (cfg.use_pdl,),
             "p8_fc1_warps": (4, 8) if race_p8 else (4,),
             "p8_fc1_stages": (2, 3) if race_p8 else (2,),
@@ -1634,7 +1628,6 @@ class PreparedPersistentDecodeLayer:
             "num_banks": self.num_banks,
             "ffn_only": False,
             "use_pdl": bool(cfg.use_pdl),
-            "use_tma_weights": bool(cfg.use_tma_weights),
         }
 
     def _trellismx_pre_kwargs(
@@ -1802,7 +1795,6 @@ class PreparedPersistentDecodeLayer:
 
         fixed_cfg = PersistentDecodePlanConfig(
             transport=self.transport,
-            use_tma_weights=False,
             use_pdl=True,
             p8_fc1_warps=(
                 int(getattr(self.p8_config, "fc1_warps", 4))
