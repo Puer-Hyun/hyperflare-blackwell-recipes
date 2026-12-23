@@ -874,3 +874,11 @@
     `split_down=True` once open PR `#598` settles). Close once
     exported-core parity and matched throughput measurements pass across those
     topologies.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of `Indices` and
+    `ScoreBits` in `hyperflare_recipes/components/owner_topk.py`
+    (`_owner_candidates` and `_owner_candidates_counted`) through Layer-3
+    `ignition export` and live multi-rank `flare run CORE` serving, and verify
+    `tests/components/test_owner_topk_fused.py` plus interleaved cold-DRAM
+    A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    exported-core serving and SM120/SM103 CUDA runs pass.

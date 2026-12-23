@@ -35,8 +35,8 @@ def _owner_candidates(Indices, ScoreBits, Active, Rank, Packed, OwnerActive,
     column = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     global_row = tl.load(Rank) * OWNER_ROWS + row
     live = tl.load(Active + global_row, global_row < ROWS, other=0) != 0
-    ids = tl.load(Indices + row * WIDTH + column, live & (column < WIDTH), other=-1)
-    bits = tl.load(ScoreBits + row * WIDTH + column, live & (column < WIDTH), other=-8388608)
+    ids = tl.load(Indices + row * WIDTH + column, live & (column < WIDTH), other=-1, eviction_policy="evict_first")
+    bits = tl.load(ScoreBits + row * WIDTH + column, live & (column < WIDTH), other=-8388608, eviction_policy="evict_first")
     tl.store(Packed + (row * WIDTH + column) * 2, bits, column < WIDTH)
     tl.store(Packed + (row * WIDTH + column) * 2 + 1, ids, column < WIDTH)
     if tl.program_id(1) == 0:
@@ -56,8 +56,8 @@ def _owner_candidates_counted(Indices, ScoreBits, Counts, Active, Rank, Packed, 
     count = tl.load(Counts + row * WORLD + peer, mask=column < WIDTH, other=0)
     count = tl.maximum(0, tl.minimum(count, TOPK))
     live = active & (offset < count)
-    ids = tl.load(Indices + row * WIDTH + column, live, other=-1)
-    bits = tl.load(ScoreBits + row * WIDTH + column, live, other=-8388608)
+    ids = tl.load(Indices + row * WIDTH + column, live, other=-1, eviction_policy="evict_first")
+    bits = tl.load(ScoreBits + row * WIDTH + column, live, other=-8388608, eviction_policy="evict_first")
     tl.store(Packed + (row * WIDTH + column) * 2, bits, column < WIDTH)
     tl.store(Packed + (row * WIDTH + column) * 2 + 1, ids, column < WIDTH)
     if tl.program_id(1) == 0:

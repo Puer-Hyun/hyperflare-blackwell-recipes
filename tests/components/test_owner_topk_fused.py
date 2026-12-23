@@ -2262,3 +2262,119 @@ def test_prepared_owner_topk_fused_pickles_and_aot_forward_guards_cuda(tmp_path)
 
 
 
+
+
+def test_owner_candidates_kernels_sm120_ptx_emit_evict_first():
+    import os
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    from hyperflare_recipes.components import owner_topk as ot
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    target = GPUTarget("cuda", 120, 32)
+    c1 = triton_compile(
+        ASTSource(
+            fn=ot._owner_candidates,
+            signature={
+                "Indices": "*i32", "ScoreBits": "*i32", "Active": "*i1",
+                "Rank": "*i32", "Packed": "*i32", "OwnerActive": "*i1",
+            },
+            constexprs={"ROWS": 512, "OWNER_ROWS": 256, "WIDTH": 4096, "BLOCK": 1024},
+        ),
+        target=target,
+        options={"num_warps": 4},
+    )
+    assert any("evict_first" in line and "ld.global" in line for line in c1.asm["ptx"].splitlines())
+
+    c2 = triton_compile(
+        ASTSource(
+            fn=ot._owner_candidates_counted,
+            signature={
+                "Indices": "*i32", "ScoreBits": "*i32", "Counts": "*i32", "Active": "*i1",
+                "Rank": "*i32", "Packed": "*i32", "OwnerActive": "*i1",
+            },
+            constexprs={"ROWS": 512, "OWNER_ROWS": 256, "WORLD": 2, "TOPK": 2048, "WIDTH": 4096, "BLOCK": 1024},
+        ),
+        target=target,
+        options={"num_warps": 4},
+    )
+    assert any("evict_first" in line and "ld.global" in line for line in c2.asm["ptx"].splitlines())
+
+
+def test_owner_candidates_evict_first_ptx_parity_and_cudagraph_cuda():
+    import os
+    import triton
+    from hyperflare_recipes.components import owner_topk as ot
+
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1 and a CUDA device")
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(675)
+    owner_rows, world, topk = 8, 2, 2048
+    width = world * topk
+    rows = owner_rows * world
+    ids = torch.arange(width, dtype=torch.int32, device=device).unsqueeze(0).expand(owner_rows, -1).contiguous()
+    bits = torch.randn((owner_rows, width), dtype=torch.float32, device=device).view(torch.int32)
+    active = torch.ones((rows,), dtype=torch.bool, device=device)
+    active[-1] = False
+    rank = torch.tensor([1], dtype=torch.int32, device=device)
+    counts = torch.full((owner_rows, world), topk, dtype=torch.int32, device=device)
+    counts[0, 1] = 128
+
+    grid = (owner_rows, triton.cdiv(width, 1024))
+    packed = torch.full((owner_rows, width, 2), -7, dtype=torch.int32, device=device)
+    owner_active = torch.zeros((owner_rows,), dtype=torch.bool, device=device)
+    c1 = ot._owner_candidates[grid](
+        ids, bits, active, rank, packed, owner_active,
+        ROWS=rows, OWNER_ROWS=owner_rows, WIDTH=width, BLOCK=1024, num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+    assert c1.n_spills == 0
+    assert any("evict_first" in line and "ld.global" in line for line in c1.asm["ptx"].splitlines())
+
+    expected_active = active[owner_rows:]
+    assert torch.equal(owner_active, expected_active)
+    exp_bits = torch.where(expected_active[:, None], bits, -8388608)
+    exp_ids = torch.where(expected_active[:, None], ids, -1)
+    assert torch.equal(packed[..., 0], exp_bits)
+    assert torch.equal(packed[..., 1], exp_ids)
+
+    # _owner_candidates_counted parity + zero-alloc CUDAGraph replay.
+    packed_c = torch.full((owner_rows, width, 2), -7, dtype=torch.int32, device=device)
+    owner_active_c = torch.zeros((owner_rows,), dtype=torch.bool, device=device)
+    c2 = ot._owner_candidates_counted[grid](
+        ids, bits, counts, active, rank, packed_c, owner_active_c,
+        ROWS=rows, OWNER_ROWS=owner_rows, WORLD=world, TOPK=topk, WIDTH=width, BLOCK=1024, num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+    assert c2.n_spills == 0
+    assert any("evict_first" in line and "ld.global" in line for line in c2.asm["ptx"].splitlines())
+    col = torch.arange(width, dtype=torch.int32, device=device)[None, :]
+    peer_cnt = counts[:, col[0] // topk]
+    live_c = expected_active[:, None] & ((col % topk) < peer_cnt)
+    exp_bits_c = torch.where(live_c, bits, -8388608)
+    exp_ids_c = torch.where(live_c, ids, -1)
+    assert torch.equal(packed_c[..., 0], exp_bits_c)
+    assert torch.equal(packed_c[..., 1], exp_ids_c)
+
+    packed_c.fill_(-7)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            ot._owner_candidates_counted[grid](
+                ids, bits, counts, active, rank, packed_c, owner_active_c,
+                ROWS=rows, OWNER_ROWS=owner_rows, WORLD=world, TOPK=topk, WIDTH=width, BLOCK=1024, num_warps=4,
+            )
+        packed_c.fill_(-7)
+        alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        alloc_after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        assert alloc_after == alloc_before
+        assert torch.equal(packed_c[..., 0], exp_bits_c)
+        assert torch.equal(packed_c[..., 1], exp_ids_c)
+    finally:
+        graph.reset()
