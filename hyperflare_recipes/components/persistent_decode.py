@@ -1900,6 +1900,10 @@ class PreparedPersistentDecodeLayer:
                     )
                     load_programs(pre_r)
                     load_programs(post_r)
+                    if hasattr(pre_r, "_refresh_measured_bpsm"):
+                        pre_r._refresh_measured_bpsm()
+                    if hasattr(post_r, "_refresh_measured_bpsm"):
+                        post_r._refresh_measured_bpsm()
                     runners[(dev_sel, bias)] = (pre_r, post_r)
                 if p8_att is not None:
                     from b12x.moe._shared.p8.plan import launch_spec
@@ -1922,6 +1926,8 @@ class PreparedPersistentDecodeLayer:
                         ),
                     )
                     load_programs(runner)
+                    if hasattr(runner, "_refresh_measured_bpsm"):
+                        runner._refresh_measured_bpsm()
                     runners[(dev_sel, bias)] = runner
             return _PreparedPersistentState(runners=runners, p8_config=eff_p8)
 
