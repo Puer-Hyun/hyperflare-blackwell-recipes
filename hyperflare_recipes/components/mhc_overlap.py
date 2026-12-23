@@ -177,7 +177,6 @@ _ROCE_REQUIRED_INTRINSICS = (
     "atomic_add_relaxed_gpu_u32",
     "fence_sc_gpu",
     "fence_sc_sys",
-    "ld_global_u32",
     "ld_global_v4_u32",
     "ld_relaxed_gpu_u64",
     "ld_relaxed_sys_v4_u32",
@@ -1860,7 +1859,7 @@ class PreparedFusedMhcAllReducePostYNorm:
     slot_bias in {0, 1})`` (CUDA graph capture) so graph capture performs zero
     compilation and tracks the live channel epoch identically to
     ``PCIeOneshotAllReduce``; RoCE runtimes pre-compile and load one
-    ``roce_prepare_mhc_post_y_norm`` launcher bound to the runtime's ABI-15
+    ``roce_prepare_mhc_post_y_norm`` launcher bound to the runtime's ABI-16
     double-buffered pinned slots.
     """
 

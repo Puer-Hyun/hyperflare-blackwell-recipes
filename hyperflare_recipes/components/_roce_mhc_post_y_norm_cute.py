@@ -11,7 +11,7 @@ One launch replaces a standalone ``RoceOneshotAllReduce`` (with optional BF16
 input addend) followed by ``ClusterMhcPostYNorm`` (with optional bit-exact
 MXFP8 quantization and SM90+ programmatic dependent launch), eliminating the
 second kernel launch and the intermediate ``[tokens, hidden]`` BF16 HBM
-round-trip while speaking the unchanged ABI-15 RoCE wire protocol
+round-trip while speaking the rail-agnostic ABI-16 RoCE wire protocol
 (``KIND_ONESHOT = 0``):
 
 1. stage: each CTA stages its assigned token rows (``row = bidx, bidx + gdim, ...``)
@@ -112,7 +112,6 @@ from ignition.components.roce._cute_intrinsics import (
     ld_relaxed_gpu_u64,
     ld_relaxed_sys_v4_u32,
     spin_until_eq_acquire_gpu_u64,
-    spin_until_eq_acquire_sys_u64,
     st_global_v4_u32,
     st_release_gpu_u64,
     st_relaxed_sys_u32,
@@ -1509,6 +1508,7 @@ def get_launcher(
         wait_sinkhorn_b,
         int(HOST_POLL_SLEEP_NS),
         int(GPU_WAKE_SLEEP_NS),
+        int(MAX_RAILS),
         has_l2_prefetch_b,
     )
     raise_if_kernel_resolution_frozen(
