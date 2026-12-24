@@ -66,8 +66,6 @@ from hyperflare_recipes.components.moe import (
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.persistent_decode import (
-    EPILOGUE_COLLAPSE_FINAL_NORM,
-    EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED,
     EPILOGUE_FUSED_NEXT_PRE_ATTN,
     EPILOGUE_POST_ONLY,
     PreparedPersistentDecodeLayer,
@@ -10122,7 +10120,7 @@ class PreparedLayer:
                 next_y_sf_rows,
                 next_y_sf_mma,
                 stream_mean,
-                head_hidden,
+                _,
             ) = pd(
                 attended,
                 residual,
@@ -10143,12 +10141,10 @@ class PreparedLayer:
                     incoming = (resid_out, next_y_norm, next_y_fp8, next_y_sf_rows, next_y_sf_mma)
                 else:
                     incoming = (resid_out, next_y_norm)
-            elif ep == EPILOGUE_COLLAPSE_FINAL_NORM:
-                incoming = (resid_out, next_y_norm)
-            elif ep == EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED:
-                incoming = (resid_out, next_y_norm, head_hidden)
-            else:
+            elif ep == EPILOGUE_POST_ONLY:
                 incoming = (resid_out,)
+            else:
+                raise ValueError(f"unsupported PreparedLayer persistent decode epilogue_mode: {ep!r}")
             observations = {"attention." + key: value for key, value in observations.items()}
             observations.update({"attention_hc.normalized": attention_normalized, "output": resid_out})
             return incoming, next_mix, records, selection, observations
@@ -12717,7 +12713,7 @@ class PreparedDecoder:
         last_pd = getattr(self.layers[-1], "persistent_decode", None) if self.layers else None
         if (
             last_pd is not None
-            and last_pd.epilogue_mode in (EPILOGUE_FUSED_NEXT_PRE_ATTN, EPILOGUE_COLLAPSE_FINAL_NORM)
+            and last_pd.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN
             and len(incoming) == 2
         ):
             residual, precomputed_final_hidden = incoming

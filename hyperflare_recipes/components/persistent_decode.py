@@ -13,8 +13,11 @@ TrellisMX P8) into DeepSeek-V4.1 decoder and DSpark draft layers while:
   ``ScratchArena`` aliasing (allocated once per unique layout via
   ``persistent_zeros``) so multi-layer execution and CUDA-graph replay never
   corrupt monotonic barrier epochs.
-- Allocating TrellisMX Stage-2 ``P8NativeTPMoE`` workspace through
-  ``ScratchArena`` via ``Plan`` memory requirements.
+- Allocating ephemeral W4A8 ``work_buf`` (``layout.work_bytes``) transiently
+  in ``__call__`` from PyTorch's shared CUDA graph pool (zero persistent VRAM),
+  and allocating TrellisMX Stage-2 ``P8NativeTPMoE`` workspace through
+  ``ScratchArena`` via ``Plan`` memory requirements (falling back to a
+  transient tensor when invoked standalone without a ``ScratchArena``).
 - Declaring all Lamport phase variants ``(False, 0)``, ``(True, 0)``,
   ``(True, 1)`` (and P8 Stage-2 compile jobs) on ``PreparationSession`` so
   ``--compile-workers`` compiles them in parallel prior to graph capture.
@@ -52,6 +55,7 @@ from b12x.decode import (
     resolve_tile_ar_transport,
     tile_ar_bank_geometry,
 )
+from b12x._lib.utils.device import get_active_sm_count, require_min_compute_sms
 from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
 from b12x.preparation import (
     CompileJob,
@@ -87,8 +91,6 @@ __all__ = [
     "PreparedPersistentDecodeLayer",
     "inspect_persistent_decode_layer",
     "link_persistent_decode_layers",
-    "prewarm_persistent_decode_cubins",
-    "supports_persistent_decode_layer",
 ]
 
 _PERSISTENT_DECODE_OWNERS: weakref.WeakValueDictionary[int, "PreparedPersistentDecodeLayer"] = (
@@ -147,6 +149,7 @@ class PersistentDecodePlanQuery:
     weight_pack: str
     csf_inline: bool
     wire_mode: str
+    mlp_transport: str = "bypass"
     epilogue_mode: int
     has_attn_fn: bool
     run_ffn_fn: bool
@@ -222,6 +225,10 @@ def _validate_plan_query(query, _device=None) -> None:
         raise ValueError(f"unsupported persistent decode backend {query.backend!r}")
     if query.world_size not in (1, 2, 3, 4):
         raise ValueError(f"unsupported persistent decode world_size {query.world_size}")
+    if query.mlp_transport not in ("bypass", "oneshot", "rsag"):
+        raise ValueError(f"invalid persistent decode mlp_transport {query.mlp_transport!r}")
+    if query.world_size == 1 and query.mlp_transport != "bypass":
+        raise ValueError("world_size==1 requires mlp_transport='bypass'")
     if not 1 <= query.max_tokens <= GB202_MID_M_MAX_TOKENS:
         raise ValueError(f"max_tokens {query.max_tokens} out of [1, {GB202_MID_M_MAX_TOKENS}]")
 
@@ -240,8 +247,9 @@ def _validate_plan_config(query, config, _device=None) -> None:
 
 
 def _default_plan_config(query: PersistentDecodePlanQuery, _device=None) -> PersistentDecodePlanConfig:
+    bucket_m = _compile_max_tokens_bucket(query.max_tokens, query.world_size)
     transport, _ = resolve_tile_ar_transport(
-        query.max_tokens, query.world_size, wire_mode=query.wire_mode
+        bucket_m, query.world_size, wire_mode=query.wire_mode
     )
     p8_warps = 8 if (query.backend == "trellismx_p8" and query.p8_input_mode == "rp2") else 4
     return PersistentDecodePlanConfig(
@@ -314,9 +322,11 @@ class PersistentDecodeSpec:
     world_size: int
     rank: int
     max_tokens: int
+    compile_max_tokens: int
     weight_pack: str
     csf_inline: bool
     transport: str
+    mlp_transport: str
     wire_mode: str
     num_banks: int
     shard_packs: int
@@ -351,16 +361,22 @@ def _is_physical_wo_a_values(t: torch.Tensor, local_groups: int, rank_dim: int, 
     )
 
 
-def _is_physical_scale_mma(t: torch.Tensor, expected_groups: int) -> bool:
+def _is_physical_scale_mma(
+    t: torch.Tensor,
+    *,
+    expected_rows: int,
+    expected_cols: int,
+    expected_groups: int,
+    device: torch.device,
+) -> bool:
+    expected_m_tiles = (int(expected_rows) + 127) // 128
+    expected_k_tiles = (int(expected_cols) + 127) // 128
     return (
         isinstance(t, torch.Tensor)
         and t.is_cuda
+        and t.device == device
         and t.dtype in (torch.uint8, torch.float8_e8m0fnu)
-        and t.ndim == 6
-        and int(t.shape[0]) == 32
-        and int(t.shape[1]) == 4
-        and int(t.shape[3]) == 4
-        and int(t.shape[5]) == expected_groups
+        and tuple(t.shape) == (32, 4, expected_m_tiles, 4, expected_k_tiles, int(expected_groups))
         and t.permute(5, 2, 4, 0, 1, 3).is_contiguous()
     )
 
@@ -373,13 +389,13 @@ def _check_channel_eligibility(
     max_tokens: int,
     hidden_size: int,
     wire_mode: str,
-) -> tuple[str, str, int, int] | None:
-    """Return ``(transport, eff_wire, num_banks, shard_packs)`` or None if incompatible.
+) -> tuple[str, str, str, int, int] | None:
+    """Return ``(transport, mlp_transport, eff_wire, num_banks, shard_packs)`` or None if incompatible.
 
     Never mutates ``PCIeOneshotAllReduce`` eager slot counters during inspection.
     """
     if world_size == 1:
-        return ("bypass", "bf16", 1, 0)
+        return ("bypass", "bypass", "bf16", 1, 0)
     if runtime is None or collectives._roce(runtime):
         return None
     channel = _resolve_oneshot_channel(runtime)
@@ -423,7 +439,7 @@ def _check_channel_eligibility(
     # layer's Phase 1 always target disjoint banks in both eager and CUDA-graph modes.
     if num_banks < LAMPORT_NUM_BANKS:
         return None
-    return (transport, eff_wire, int(num_banks), int(shard_packs))
+    return (transport, mlp_transport, eff_wire, int(num_banks), int(shard_packs))
 
 
 def _check_inline_csf_payloads(
@@ -513,6 +529,8 @@ def _inspect_trellismx_p8(
     contract = attachment.contract
     if int(contract.top_k) != int(top_k) or int(contract.hidden_size) != int(hidden_size):
         return None
+    if int(contract.intermediate_size) <= 0 or int(contract.intermediate_size) % 128 != 0:
+        return None
     if torch.device(contract.device) != device:
         return None
 
@@ -535,12 +553,18 @@ def _inspect_trellismx_p8(
         csf_inline_scales=bool(spec.csf_inline_scales),
         alphabet=contract.alphabet,
     )
-    props = torch.cuda.get_device_properties(device)
+    try:
+        cap = tuple(int(v) for v in torch.cuda.get_device_capability(device))
+        active_sms = int(get_active_sm_count(device))
+    except Exception:
+        return None
+    if active_sms <= 0:
+        return None
     dev_id = DeviceIdentity(
         vendor="nvidia",
-        compute_capability=(int(props.major), int(props.minor)),
-        sm_count=int(props.multi_processor_count),
-        product_name=str(props.name),
+        compute_capability=cap,
+        sm_count=active_sms,
+        product_name="cuda",
     )
     p8_config = _p8_default_config(p8_query, dev_id)
     l_spec = p8_moe.launch_spec(p8_config)
@@ -591,6 +615,14 @@ def inspect_persistent_decode_layer(
     rank = int(getattr(shard, "rank", 0))
     if world_size not in (1, 2, 3, 4) or not (0 <= rank < world_size):
         return None
+    if wire_mode != "bf16":
+        return None
+    compile_max_tokens = _compile_max_tokens_bucket(tokens, world_size)
+    try:
+        if int(get_active_sm_count(dev)) <= 0:
+            return None
+    except Exception:
+        return None
 
     hidden_size = int(text_config["hidden_size"])
     top_k = int(text_config["num_experts_per_tok"]) if top_k is None else int(top_k)
@@ -620,13 +652,13 @@ def inspect_persistent_decode_layer(
         runtime,
         world_size=world_size,
         rank=rank,
-        max_tokens=tokens,
+        max_tokens=compile_max_tokens,
         hidden_size=hidden_size,
         wire_mode=wire_mode,
     )
     if ch_info is None:
         return None
-    transport, eff_wire, num_banks, shard_packs = ch_info
+    transport, mlp_transport, eff_wire, num_banks, shard_packs = ch_info
 
     # Validate attention output WOProjectionMXFP8Weights (uses scale_mma natively!).
     attn_dict = getattr(weights, "attention", None)
@@ -652,7 +684,13 @@ def inspect_persistent_decode_layer(
         return None
     if not _is_physical_wo_a_values(wo_a_w, local_groups, rank_dim, group_width):
         return None
-    if not _is_physical_scale_mma(wo_a_s, local_groups):
+    if not _is_physical_scale_mma(
+        wo_a_s,
+        expected_rows=rank_dim,
+        expected_cols=group_width,
+        expected_groups=local_groups,
+        device=dev,
+    ):
         return None
     if (
         not isinstance(wo_b_w, torch.Tensor)
@@ -662,9 +700,15 @@ def inspect_persistent_decode_layer(
         or not wo_b_w.is_contiguous()
     ):
         return None
-    if not _is_physical_scale_mma(wo_b_s, 1):
+    if not _is_physical_scale_mma(
+        wo_b_s,
+        expected_rows=hidden_size,
+        expected_cols=local_groups * rank_dim,
+        expected_groups=1,
+        device=dev,
+    ):
         return None
-    if any(t.device != dev for t in (wo_a_w, wo_a_s, wo_b_w, wo_b_s)):
+    if wo_a_w.device != dev or wo_b_w.device != dev:
         return None
 
     total_o_groups = int(text_config.get("o_groups", 8))
@@ -714,8 +758,20 @@ def inspect_persistent_decode_layer(
             or tuple(sh_down_w.shape) != (hidden_size, shared_inter)
             or not sh_gu_w.is_contiguous()
             or not sh_down_w.is_contiguous()
-            or not _is_physical_scale_mma(sh_gu_s, 1)
-            or not _is_physical_scale_mma(sh_down_s, 1)
+            or not _is_physical_scale_mma(
+                sh_gu_s,
+                expected_rows=2 * shared_inter,
+                expected_cols=hidden_size,
+                expected_groups=1,
+                device=dev,
+            )
+            or not _is_physical_scale_mma(
+                sh_down_s,
+                expected_rows=hidden_size,
+                expected_cols=shared_inter,
+                expected_groups=1,
+                device=dev,
+            )
         ):
             return None
 
@@ -807,8 +863,13 @@ def inspect_persistent_decode_layer(
             dev,
             hidden_size=hidden_size,
             inter_local=inter_local,
+            shared_inter=shared_inter,
+            local_groups=local_groups,
+            rank_dim=rank_dim,
+            group_width=group_width,
             world_size=world_size,
-            max_tokens=tokens,
+            max_tokens=compile_max_tokens,
+            backend="trellismx_p8",
         ):
             return None
         spec = PersistentDecodeSpec(
@@ -826,9 +887,11 @@ def inspect_persistent_decode_layer(
             world_size=world_size,
             rank=rank,
             max_tokens=tokens,
+            compile_max_tokens=compile_max_tokens,
             weight_pack="trellismx_p8",
             csf_inline=False,
             transport=transport,
+            mlp_transport=mlp_transport,
             wire_mode=eff_wire,
             num_banks=num_banks,
             shard_packs=shard_packs,
@@ -906,8 +969,13 @@ def inspect_persistent_decode_layer(
         dev,
         hidden_size=hidden_size,
         inter_local=inter_local,
+        shared_inter=shared_inter,
+        local_groups=local_groups,
+        rank_dim=rank_dim,
+        group_width=group_width,
         world_size=world_size,
-        max_tokens=tokens,
+        max_tokens=compile_max_tokens,
+        backend="w4a8",
     ):
         return None
 
@@ -961,9 +1029,11 @@ def inspect_persistent_decode_layer(
         world_size=world_size,
         rank=rank,
         max_tokens=tokens,
+        compile_max_tokens=compile_max_tokens,
         weight_pack=weight_pack,
         csf_inline=csf_inline,
         transport=transport,
+        mlp_transport=mlp_transport,
         wire_mode=eff_wire,
         num_banks=num_banks,
         shard_packs=shard_packs,
@@ -1010,11 +1080,6 @@ def inspect_persistent_decode_layer(
         "alpha2": alpha2,
     }
     return (spec, tensors, None)
-
-
-def supports_persistent_decode_layer(weights, **kwargs) -> bool:
-    """Return True when ``weights`` and runtime topology support SM120 persistent decode."""
-    return inspect_persistent_decode_layer(weights, **kwargs) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -1134,7 +1199,8 @@ def _allocate_persistent_scratch(
 
     For ``backend == "w4a8"``, only the tiny self-resetting control/barrier region
     (``layout.sync_bytes``, ~200-310 KiB) is kept persistent while all activation
-    and split-K intermediates (``layout.work_bytes``) live in ``ScratchArena``.
+    and split-K intermediates (``layout.work_bytes``) are allocated transiently in
+    ``__call__`` from PyTorch's shared CUDA graph pool.
     """
     dev = torch.device(device)
     alloc_bytes = int(layout.sync_bytes) if backend == "w4a8" else int(layout.total_bytes)
@@ -1403,17 +1469,11 @@ class PreparedPersistentDecodeLayer:
         self.world_size = spec.world_size
         self.rank = spec.rank
         self.max_tokens = spec.max_tokens
-        self.compile_max_tokens = _compile_max_tokens_bucket(spec.max_tokens, spec.world_size)
+        self.compile_max_tokens = int(spec.compile_max_tokens)
         self.weight_pack = spec.weight_pack
         self.csf_inline = spec.csf_inline
         self.transport = spec.transport
-        self.mlp_transport, _ = resolve_tile_ar_transport(
-            spec.max_tokens,
-            spec.world_size,
-            wire_mode=spec.wire_mode,
-            transport_override=("bypass" if spec.transport == "bypass" else None),
-            kind="mlp",
-        )
+        self.mlp_transport = spec.mlp_transport
         self.wire_mode = spec.wire_mode
         self.num_banks = spec.num_banks
         self.shard_packs = spec.shard_packs
@@ -1503,9 +1563,6 @@ class PreparedPersistentDecodeLayer:
             if t is not None:
                 record_numeric_tensor(t)
 
-        # MXFP8 output storage shapes matching mxfp8.dense_rows_storage_shapes(M, H).
-        self.mxfp8_shapes = mxfp8.dense_rows_storage_shapes(self.max_tokens, self.hidden_size)
-
         # Runtime & preparation state (stripped in __getstate__ for clean forward_metadata pickling).
         self.runtime = runtime
         self._p8_attachment = p8_attachment
@@ -1519,11 +1576,10 @@ class PreparedPersistentDecodeLayer:
             max_tokens=self.compile_max_tokens,
         )
         self.scratch: torch.Tensor | None = None
-        self.work_scratch: torch.Tensor | None = None
         self.work_scratch_nbytes: int = 0
         self.p8_scratch: torch.Tensor | None = None
         self.p8_scratch_nbytes: int = 0
-        self._l2_configured = False
+        self._l2_configured_key: tuple[int, int, int] | None = None
 
         # Handle attribute matching Ignition AOT's unbacked-source `.*handle` rule.
         self.handle = next(_PERSISTENT_DECODE_HANDLES)
@@ -1535,7 +1591,7 @@ class PreparedPersistentDecodeLayer:
         state["_p8_attachment"] = None
         state["plan"] = None
         state["_runners"] = {}
-        state["_l2_configured"] = False
+        state["_l2_configured_key"] = None
         return state
 
     def __setstate__(self, state):
@@ -1580,7 +1636,7 @@ class PreparedPersistentDecodeLayer:
 
     def _w4a8_kwargs(self, cfg: PersistentDecodePlanConfig, *, device_slot_selection: bool, slot_bias: int) -> dict:
         mlp_transport, _ = resolve_tile_ar_transport(
-            self.max_tokens,
+            self.compile_max_tokens,
             self.world_size,
             wire_mode=self.wire_mode,
             transport_override=("bypass" if cfg.transport == "bypass" else None),
@@ -1673,7 +1729,7 @@ class PreparedPersistentDecodeLayer:
         self, cfg: PersistentDecodePlanConfig, *, device_slot_selection: bool, slot_bias: int
     ) -> dict:
         mlp_transport, mlp_wire = resolve_tile_ar_transport(
-            self.max_tokens,
+            self.compile_max_tokens,
             self.world_size,
             wire_mode=self.wire_mode,
             transport_override=("bypass" if cfg.transport == "bypass" else None),
@@ -1750,6 +1806,7 @@ class PreparedPersistentDecodeLayer:
             weight_pack=self.weight_pack,
             csf_inline=self.csf_inline,
             wire_mode=self.wire_mode,
+            mlp_transport=self.mlp_transport,
             epilogue_mode=self.epilogue_mode,
             has_attn_fn=self.has_attn_fn,
             run_ffn_fn=self.run_ffn_fn,
@@ -2028,11 +2085,10 @@ class PreparedPersistentDecodeLayer:
             else:
                 self._runners = dict(prepared_state)
             if self.backend == "w4a8":
-                # Keep ephemeral W4A8 work_scratch out of persistent ScratchArena slabs:
-                # allocating transiently inside the forward pulls directly from the shared
-                # CUDA graph pool (0 MiB net persistent VRAM across all buckets & layers).
+                # Keep ephemeral W4A8 work_buf out of persistent ScratchArena slabs:
+                # allocating transiently inside __call__ pulls directly from PyTorch's
+                # shared CUDA graph pool (0 MiB net persistent VRAM across buckets & layers).
                 self.work_scratch_nbytes = int(self.layout.work_bytes)
-                self.work_scratch = None
             elif self.backend == "trellismx_p8":
                 specs = self.plan.scratch_specs()
                 if specs:
@@ -2078,7 +2134,7 @@ class PreparedPersistentDecodeLayer:
             decode_channel_sentinel_params(channel)
         )
         num_banks, bank_stride, ag_off = tile_ar_bank_geometry(
-            self.max_tokens,
+            self.compile_max_tokens,
             self.hidden_size,
             shard_packs,
             two_shot=(self.transport == "rsag" or self.mlp_transport == "rsag"),
@@ -2101,9 +2157,38 @@ class PreparedPersistentDecodeLayer:
         )
 
     def _ensure_l2_persistence(self, scratch: torch.Tensor) -> None:
-        if not self._l2_configured and scratch.is_cuda:
-            self._l2_configured = True
-            configure_l2_persistence(scratch)
+        # Skip during CUDA graph capture: b12x.decode.configure_l2_persistence calls
+        # cuCtxSetLimit (which invalidates stream capture), and sticky stream-level
+        # access policy windows must not leak onto downstream captured nodes.
+        if not scratch.is_cuda or torch.cuda.is_current_stream_capturing():
+            return
+        stream = torch.cuda.current_stream(scratch.device)
+        key = (
+            int(stream.cuda_stream),
+            int(scratch.data_ptr()),
+            int(scratch.numel() * scratch.element_size()),
+        )
+        if self._l2_configured_key == key:
+            return
+        self._l2_configured_key = key
+        configure_l2_persistence(scratch, stream=stream)
+
+    def _record_active_sm_requirement(self) -> None:
+        """Record the co-resident SM count required by the non-cooperative spin-barrier grid."""
+        if self.device.type != "cuda":
+            return
+        stream = torch.cuda.current_stream(self.device)
+        active_sms = max(1, int(get_active_sm_count(self.device, stream=stream)))
+        require_min_compute_sms(
+            active_sms,
+            device=self.device,
+            stream=stream,
+            owner=(
+                "PreparedPersistentDecodeLayer(trellismx_p8)"
+                if self.backend == "trellismx_p8"
+                else "PreparedPersistentDecodeLayer(w4a8)"
+            ),
+        )
 
     def run_eager(
         self,
@@ -2137,6 +2222,7 @@ class PreparedPersistentDecodeLayer:
                 "PreparedPersistentDecodeLayer was invoked before PreparationSession finalization"
             )
         self._ensure_l2_persistence(work_scratch if work_scratch is not None else scratch)
+        self._record_active_sm_requirement()
         img_mask_u8 = None
         if image_mask is not None and self.has_image_bias:
             img_mask_u8 = (
@@ -2393,6 +2479,8 @@ class PreparedPersistentDecodeLayer:
         dep_list = [t for t in dependencies if isinstance(t, torch.Tensor)]
 
         if self.backend == "trellismx_p8":
+            # Production exports allocate p8_scratch via ScratchArena; standalone non-arena
+            # invocations fall back to an ephemeral local buffer.
             p8_buf = (
                 self.p8_scratch
                 if self.p8_scratch is not None
@@ -2422,14 +2510,12 @@ class PreparedPersistentDecodeLayer:
                 self.handle,
             )
         else:
-            work_buf = (
-                self.work_scratch
-                if self.work_scratch is not None
-                else torch.empty(
-                    (max(self.work_scratch_nbytes or int(self.layout.work_bytes), 1),),
-                    dtype=torch.uint8,
-                    device=dev,
-                )
+            # Transient W4A8 workspace allocated from PyTorch's shared CUDA graph pool
+            # (reused across sequential layers and buckets with 0 MiB persistent VRAM).
+            work_buf = torch.empty(
+                (max(self.work_scratch_nbytes or int(self.layout.work_bytes), 1),),
+                dtype=torch.uint8,
+                device=dev,
             )
             _persistent_w4a8_decode_layer_op(
                 attn_out,
@@ -2498,6 +2584,11 @@ def link_persistent_decode_layers(
 
     Returns True if at least one layer uses persistent decode.
     """
+    if final_epilogue_mode not in (None, EPILOGUE_POST_ONLY, EPILOGUE_FUSED_NEXT_PRE_ATTN):
+        raise ValueError(
+            "link_persistent_decode_layers supports final_epilogue_mode in "
+            f"(None, EPILOGUE_POST_ONLY, EPILOGUE_FUSED_NEXT_PRE_ATTN), got {final_epilogue_mode!r}"
+        )
     aux_set = frozenset(int(i) for i in aux_layers)
     local_scratch_pool: dict[tuple, torch.Tensor] = {}
     any_persistent = False
@@ -2510,11 +2601,7 @@ def link_persistent_decode_layers(
         write_mean = (idx + 1) in aux_set
         if idx == num_layers - 1:
             if (
-                final_epilogue_mode in (
-                    EPILOGUE_FUSED_NEXT_PRE_ATTN,
-                    EPILOGUE_COLLAPSE_FINAL_NORM,
-                    EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED,
-                )
+                final_epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN
                 and final_norm_weight is not None
                 and isinstance(final_norm_weight, torch.Tensor)
                 and final_norm_weight.is_cuda
@@ -2561,91 +2648,3 @@ def link_persistent_decode_layers(
             local_scratch_pool=local_scratch_pool,
         )
     return any_persistent
-
-
-def prewarm_persistent_decode_cubins(
-    session,
-    *,
-    rank: int = 0,
-    world_size: int = 1,
-    max_workers: int | None = None,
-    tuning_replica: bool = False,
-) -> int:
-    """Pre-compile missing persistent decode cubins in parallel before ``session.tune()``.
-
-    ``decode.persistent`` plans use fixed ``override`` selections, which
-    ``PreparationSession`` otherwise compiles one obligation at a time. Running
-    a single deduplicated ``CompilePool`` batch on rank 0 saturates compile
-    workers without modifying ``b12x.preparation`` (preserving all cached
-    tuning selections across every other contract).
-    """
-    import pickle
-    import time
-
-    recorded = getattr(session, "_recorded_requests", None)
-    dev = getattr(session, "device", None)
-    if not recorded or dev is None or getattr(dev, "ordinal", None) is None:
-        return 0
-    compiled_count = 0
-    if rank == 0 and not tuning_replica:
-        req_workers = (
-            int(max_workers)
-            if max_workers is not None
-            else int(getattr(session, "requested_compile_workers", None) or getattr(session, "compile_workers", 0) or 0)
-        )
-        if req_workers > 1:
-            unique_jobs: dict[bytes, CompileJob] = {}
-            for req in recorded.values():
-                plan = getattr(req, "plan", None)
-                if plan is None or getattr(plan, "component_id", None) != "decode.persistent":
-                    continue
-                fn = getattr(plan, "_compile_jobs", None)
-                if fn is None:
-                    continue
-                cfg = plan.override if plan.override is not None else plan.contract.default_config(plan.query, dev.identity)
-                for job in fn(cfg, dev):
-                    unique_jobs.setdefault(pickle.dumps(job, protocol=5), job)
-            if unique_jobs:
-                from b12x._lib.compile_plan import compiled_program_available
-                from b12x._lib.compile_pool import CompilePool
-
-                t0 = time.monotonic()
-                jobs = tuple(unique_jobs.values())
-                pool_workers = min(len(jobs), req_workers, 64)
-                pool = CompilePool(
-                    device_ordinal=dev.ordinal,
-                    compute_capability=dev.identity.compute_capability,
-                    device_uuid=dev.uuid,
-                    product_name=dev.identity.product_name,
-                    sm_count=dev.identity.sm_count,
-                    max_shared_memory_per_block=dev.max_shared_memory_per_block,
-                    max_shared_memory_per_multiprocessor=dev.max_shared_memory_per_multiprocessor,
-                    workers=pool_workers,
-                    physical_sm_count=dev.physical_sm_count,
-                )
-                try:
-                    plans = pool.plan(jobs)
-                    missing = [
-                        p
-                        for p in plans
-                        if any(not compiled_program_available(prog) for prog in p.programs)
-                    ]
-                    compiled_count = len(missing)
-                    if missing:
-                        pool.submit_plans(missing, required=True)
-                        while pool.pending:
-                            pool.wait_for_progress(0.05)
-                finally:
-                    pool.close()
-                if compiled_count:
-                    print(
-                        f"prewarm decode.persistent: compiled {compiled_count}/{len(jobs)} cubins "
-                        f"in {time.monotonic() - t0:.1f}s ({pool_workers} workers)",
-                        flush=True,
-                    )
-    if world_size > 1:
-        import torch.distributed as dist
-
-        if dist.is_initialized():
-            dist.barrier()
-    return compiled_count

@@ -59,9 +59,8 @@ from b12x.quantization import mxfp8
 
 from hyperflare_recipes.components.collectives import PendingReduceScatter
 from hyperflare_recipes.components.persistent_decode import (
-    EPILOGUE_COLLAPSE_FINAL_NORM,
-    EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED,
     EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    EPILOGUE_POST_ONLY,
 )
 from hyperflare_recipes.components.deepseek_vision import (
     PreparedVisionGeneration,
@@ -833,11 +832,11 @@ def _layer_out_mode(layer) -> str:
     if pd is not None:
         if pd.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN:
             return "persistent_mxfp8" if pd.emit_next_mxfp8 else "persistent_bf16"
-        if pd.epilogue_mode == EPILOGUE_COLLAPSE_FINAL_NORM:
-            return "persistent_final"
-        if pd.epilogue_mode == EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED:
-            return "persistent_final_draft"
-        return "single"
+        if pd.epilogue_mode == EPILOGUE_POST_ONLY:
+            return "single"
+        raise ValueError(
+            f"unsupported persistent decode epilogue_mode for staged execution: {pd.epilogue_mode!r}"
+        )
     if getattr(layer, "defer_mlp_reduce", False):
         if getattr(layer, "ffn_fused_mhc", None) is not None:
             if getattr(layer, "defer_ffn_sinkhorn", False):
@@ -1551,7 +1550,7 @@ def _assemble_decoder_tail_outputs(
     last_pd = getattr(decoder.layers[-1], "persistent_decode", None)
     if (
         last_pd is not None
-        and last_pd.epilogue_mode in (EPILOGUE_FUSED_NEXT_PRE_ATTN, EPILOGUE_COLLAPSE_FINAL_NORM)
+        and last_pd.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN
         and len(incoming) == 2
     ):
         residual, precomputed_hidden = incoming
@@ -3530,7 +3529,7 @@ def _build_verify_or_packed_stages(
             packed.validation is not None,
             bool(packed.early_engram_publish),
             l0_out_mode,
-            carry_layout.tensor_count,
+            carry_layout.schema_key,
             raw_hist_spec is not None,
             has_selection,
             has_candidates,
@@ -3583,7 +3582,7 @@ def _build_verify_or_packed_stages(
             target.width,
             tokens,
             l0_out_mode,
-            carry_layout.tensor_count,
+            carry_layout.schema_key,
             raw_hist_spec is not None,
             has_selection,
             has_candidates,
@@ -3720,7 +3719,7 @@ def _build_verify_or_packed_stages(
         tokens,
         pad_width,
         last_in_mode,
-        carry_layout.tensor_count,
+        carry_layout.schema_key,
         bool(target.vocabulary_parallel),
         bool(getattr(target, "use_compact_target_logits", False)),
         bool(getattr(target, "deferred_vocab_norm", False)),
@@ -4107,7 +4106,7 @@ class _GenerationTailStage:
         last_pd = getattr(self.last_layer, "persistent_decode", None)
         if (
             last_pd is not None
-            and last_pd.epilogue_mode in (EPILOGUE_FUSED_NEXT_PRE_ATTN, EPILOGUE_COLLAPSE_FINAL_NORM)
+            and last_pd.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN
             and len(incoming) == 2
         ):
             residual, precomputed_hidden = incoming
@@ -4362,7 +4361,7 @@ def _suffix128_boundary_writes_and_stages(
         bool(getattr(decoder, "compact_logits", False)),
         bool(getattr(decoder, "concatenated_feedback", False)),
         bool(getattr(decoder, "fused_feedback", False)),
-        suffix_carry_layout.tensor_count,
+        suffix_carry_layout.schema_key,
         suffix_has_selection,
         suffix_has_candidates,
         suffix_candidate_width,
@@ -4511,7 +4510,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 self._meta_layout.max_query_tokens,
                 self._geom_layout.window_page_size,
                 l0_out_mode,
-                enc_carry_layout.tensor_count,
+                enc_carry_layout.schema_key,
                 raw_hist_spec is not None,
                 enc_has_sel,
                 enc_has_cands,
@@ -4613,8 +4612,8 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 tokens,
                 last_enc_mode,
                 self._suffix_meta_layout.tokens,
-                enc_carry_layout.tensor_count,
-                suffix_carry_layout.tensor_count,
+                enc_carry_layout.schema_key,
+                suffix_carry_layout.schema_key,
                 raw_hist_spec is not None,
                 enc_has_sel,
                 suffix_has_sel,
@@ -4696,7 +4695,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             self._meta_layout.max_query_tokens,
             self._geom_layout.window_page_size,
             l0_out_mode,
-            carry_layout.tensor_count,
+            carry_layout.schema_key,
             raw_hist_spec is not None,
             has_sel,
             has_cands,
@@ -4814,7 +4813,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             self._meta_layout.max_query_tokens,
             self._geom_layout.window_page_size,
             last_in_mode,
-            carry_layout.tensor_count,
+            carry_layout.schema_key,
             bool(gen.sample),
             gen.context is not None,
             bool(getattr(decoder, "compact_head", False)),
@@ -6373,7 +6372,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 getattr(decoder.table_requests, "lookahead_inputs", None) is not None,
                 bool(getattr(decoder, "defer_l15_engram_publish", False)),
                 getattr(decoder, "vision", None) is not None,
-                suffix_carry_layout.tensor_count,
+                suffix_carry_layout.schema_key,
                 suffix_has_sel,
                 suffix_has_cands,
                 suffix_cand_w,
@@ -6863,7 +6862,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             bool(getattr(decoder.layers[decoder.weights.config.decoder_start].boundary, "val_uses_separate_dma", False)),
             self._suffix_meta_layout.tokens,
             raw_hist_spec is not None,
-            suffix_carry_layout.tensor_count,
+            suffix_carry_layout.schema_key,
             suffix_has_sel,
             suffix_has_cands,
             suffix_cand_w,

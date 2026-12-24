@@ -1304,7 +1304,8 @@ def persist_p8_runtime_fields(p8_rt: Any, *, include_streams: bool = False) -> N
         for t in (p8_rt.w13_stream, p8_rt.w2_stream):
             record_numeric_tensor(t)
     for t in (p8_rt.w13_sfb, p8_rt.w2_sfb):
-        record_numeric_tensor(t)
+        if t is not None:
+            record_numeric_tensor(t)
 
 
 def _trellismx_p8_runtime(prepared: Any) -> Any | None:

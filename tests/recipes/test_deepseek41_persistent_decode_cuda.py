@@ -4,40 +4,58 @@
 
 """SM120 CUDA parity, multi-GPU (TP1/TP3/TP4), CUDA-graph & AOT tests for persistent decode.
 
-Exercises the full ``hyperflare_recipes`` DeepSeek-V4.1 wiring end-to-end on real SM120 GPUs:
+Exercises the full ``hyperflare_recipes`` DeepSeek-V4.1 wiring end-to-end on real SM120 GPUs
+(requires ``FLARE_RUN_CUDA_TESTS=1``; multi-GPU TP tests additionally require
+``FLARE_RUN_TP_CUDA_TESTS=1`` and explicit ``CUDA_VISIBLE_DEVICES``):
 1. Single-layer ``PreparedLayer`` parity vs non-megakernel reference (`persistent_decode=False`)
-   across W4A8 MXFP4 Dense (`M=1,4,8,16,32,64`, `experts=32` & `384`, `image_mask`, `live_counts`)
-   and W4A8 inline 1-bit CSF (`Mxfp4CsfWeights`, `M=1,4,16,64`).
+   across W4A8 MXFP4 Dense (`M=1,4,8,16,32,64`, `experts=32` & `384`, `live_counts`)
+   and W4A8 inline 1-bit CSF (`Mxfp4CsfWeights`, `M=1,4,16,64`), plus direct
+   ``PreparedPersistentDecodeLayer`` `image_mask` / `vision_correction` bias parity.
 2. Multi-layer ``PreparedDecoder`` chain (`L0..L3`) with `EPILOGUE_FUSED_NEXT_PRE_ATTN`
-   (`emit_next_mxfp8=True`), `write_stream_mean=True` aux capture, `EPILOGUE_COLLAPSE_FINAL_NORM`,
-   `RecordedPreparationSession` + `ScratchArena` + `freeze_kernel_resolution`, Ignition AOT
-   `compile_forward`, and multi-iteration `torch.cuda.CUDAGraph` replay.
-3. Multi-layer DSpark ``PreparedDraft`` (`D0..D2`) with `EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED`
-   (both `logit_slice=None` and `logit_slice=(0, 2)`) and CUDA-graph replay.
+   (`emit_next_mxfp8=True` on interior layers and `emit_next_mxfp8=False` for final norm
+   collapse), `write_stream_mean=True` aux capture, `RecordedPreparationSession` + `ScratchArena`,
+   Ignition AOT `compile_forward`, and multi-iteration `torch.cuda.CUDAGraph` replay verified
+   against both the unfused reference and an independent eager persistent oracle.
+3. Multi-layer DSpark ``PreparedDraft`` (`D0..D2`) with `EPILOGUE_FUSED_NEXT_PRE_ATTN` on
+   `D0..D1` and `EPILOGUE_POST_ONLY` on `D2` (both `logit_slice=None` and `logit_slice=(0, 2)`)
+   and CUDA-graph replay.
 4. TrellisMX P8 (`P8NativeTPMoE` 3-stage PDL via `load_ds41_trellis_experts`) 2-layer parity +
    `ScratchArena` workspace isolation + CUDA-graph replay at TP=1.
-5. Multi-GPU **TP=3** (explicitly exercising Rank-2 padded WO group `active_wo_groups=2`) and
-   **TP=4** (W4A8 Dense, W4A8 inline CSF, AND TrellisMX P8) over a single shared
-   ``PCIeOneshotAllReduce`` channel with multi-layer parity and CUDA-graph replay.
+5. Recipe-level active-SM capture metadata (`track_capture_min_compute_sms` /
+   `track_capture_cooperative_policies`) and same-cubin reduced-grid CUDA parity on both W4A8
+   and TrellisMX P8 wrappers.
+6. Multi-GPU **TP=3** (explicitly exercising Rank-2 padded WO group `active_wo_groups=2` on
+   W4A8 Dense and TrellisMX P8 `inter=2304`/`768`) and **TP=4** (W4A8 Dense and inline CSF at
+   `inter=2304`/`576`, TrellisMX P8 at `inter=2048`/`512`) over a single shared
+   ``PCIeOneshotAllReduce`` channel with multi-layer parity and CUDA-graph replay, plus
+   TP=4 TrellisMX `inter=2304`/`576` options gating and fail-closed post-Hadamard validation.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
 from datetime import timedelta
+import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 
+import cuda.bindings.driver as cuda_drv
 import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 from safetensors.torch import save_file
 
+from b12x._lib.utils.device import (
+    get_active_sm_count,
+    limit_active_sm_count,
+    track_capture_min_compute_sms,
+)
 from b12x.gemm import wo_projection
 from b12x.loader._csf_blocks import export_csf_blocks
 from b12x.moe import fused_moe as moe
@@ -45,6 +63,7 @@ from ignition.preparation.collectives import CollectivePreparation
 from ignition.preparation.compilation import compile_forward
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession
+from ignition.runtime_patches import static_triton as _static_triton
 
 from hyperflare_recipes.components.collectives import create_all_reduce_runtime
 from hyperflare_recipes.components.paged_batch import Metadata
@@ -52,7 +71,9 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.persistent_decode import (
     EPILOGUE_FUSED_NEXT_PRE_ATTN,
     EPILOGUE_POST_ONLY,
+    PreparedPersistentDecodeLayer,
     _next_qkv_accepts_prequant,
+    inspect_persistent_decode_layer,
     link_persistent_decode_layers,
 )
 from hyperflare_recipes.components.weights import MLPWeights, quantize_bf16_linear_as_mxfp8
@@ -85,6 +106,20 @@ from hyperflare_recipes.recipes.deepseek41.weights import (
 
 
 def _require_sm120(min_gpus: int = 1) -> None:
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
+        pytest.skip("set FLARE_RUN_CUDA_TESTS=1 to run CUDA tests")
+    if min_gpus > 1:
+        if os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1":
+            pytest.skip("set FLARE_RUN_TP_CUDA_TESTS=1 to run multi-GPU TP CUDA tests")
+        visible = [
+            tok.strip()
+            for tok in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+            if tok.strip()
+        ]
+        if len(visible) < min_gpus:
+            pytest.skip(
+                f"set CUDA_VISIBLE_DEVICES with >= {min_gpus} GPUs to run TP={min_gpus} CUDA tests"
+            )
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     if torch.cuda.device_count() < min_gpus:
@@ -701,7 +736,7 @@ def _make_model_weights(
 
 
 @pytest.mark.parametrize(
-    ("tokens", "num_experts", "use_csf", "with_vision_and_valid"),
+    ("tokens", "num_experts", "use_csf", "with_valid_tokens_clamp"),
     [
         (1, 32, False, False),
         (4, 384, False, True),
@@ -717,7 +752,7 @@ def _make_model_weights(
 )
 @torch.no_grad()
 def test_prepared_layer_w4a8_dense_and_csf_parity_tp1(
-    tokens: int, num_experts: int, use_csf: bool, with_vision_and_valid: bool
+    tokens: int, num_experts: int, use_csf: bool, with_valid_tokens_clamp: bool
 ):
     _require_sm120(1)
     device = torch.device("cuda:0")
@@ -730,7 +765,6 @@ def test_prepared_layer_w4a8_dense_and_csf_parity_tp1(
         seed=4100 + tokens + (500 if use_csf else 0),
         num_experts=num_experts,
         use_csf=use_csf,
-        with_vision_correction=with_vision_and_valid,
         # MidM (tokens > 8) runs native MXFP8 E4M3 wo_a QMMA while non-persistent reference
         # stays in BF16 until M >= 64; separate router margins for MidM so ~1% FP8 wo_a
         # rounding does not flip near-tie synthetic Gaussian top-k experts.
@@ -742,10 +776,8 @@ def test_prepared_layer_w4a8_dense_and_csf_parity_tp1(
         batch=batch,
         device=device,
         seed=200 + tokens,
-        valid_tokens=max(1, tokens - 1) if with_vision_and_valid else None,
+        valid_tokens=max(1, tokens - 1) if with_valid_tokens_clamp else None,
     )
-    if with_vision_and_valid:
-        md.token_ids[0] = 129285  # triggers vision router correction bias on row 0
 
     gen = torch.Generator(device=device).manual_seed(300 + tokens)
     resid_in = (torch.randn((tokens, 4, 5120), generator=gen, device=device) * 0.15).bfloat16()
@@ -798,21 +830,19 @@ def test_prepared_layer_w4a8_dense_and_csf_parity_tp1(
             session.tune(show_progress=False)
             arena.release_preparation()
             indices = win_meta(md)
-            img_mask = (md.token_ids >= 129280) if with_vision_and_valid else None
             out_inc, out_mix, _, _ = layer(
                 (resid_in.clone(),),
                 pre_mix.clone(),
                 md,
                 indices,
                 (None, None, None),
-                image_mask=img_mask,
             )
             torch.cuda.synchronize(device)
             return out_inc[0].clone(), out_mix.clone()
 
     ref_res, ref_mix = run_variant(enable_pd=False)
     pd_res, pd_mix = run_variant(enable_pd=True)
-    valid_n = max(1, tokens - 1) if with_vision_and_valid else tokens
+    valid_n = max(1, tokens - 1) if with_valid_tokens_clamp else tokens
     # Persistent decode runs native SM120 MXFP8 E4M3 QMMA (3-bit mantissa) on WO-B and Shared Down
     # across all M (and at M >= 64 reference PreparedAttention/PreparedMLP also quantize activations
     # to MXFP8 E4M3), yielding ~0.07-0.08 rel_l2 vs the non-persistent BF16 reference path.
@@ -826,6 +856,126 @@ def test_prepared_layer_w4a8_dense_and_csf_parity_tp1(
         max_rel_l2=resid_max_rel,
     )
     _assert_close_cos(pd_mix[:valid_n], ref_mix[:valid_n], label=f"W4A8 layer pre_mix M={tokens} csf={use_csf}", min_cos=0.9995)
+
+
+@torch.no_grad()
+def test_prepared_persistent_decode_layer_image_mask_bias_parity_tp1():
+    """Directly exercise PreparedPersistentDecodeLayer with has_image_mask=True and vision_correction."""
+    _require_sm120(1)
+    device = torch.device("cuda:0")
+    shard = TensorParallelShard(0, 1)
+    tokens, num_experts, top_k = 4, 32, 6
+    cfg = _make_model_config(num_layers=1, num_experts=num_experts, top_k=top_k, aux_layers=())
+    layer_w = _build_layer_weights(
+        layer_idx=0,
+        shard=shard,
+        device=device,
+        seed=4901,
+        num_experts=num_experts,
+        with_vision_correction=True,
+    )
+    # Give base correction a clear preference for high expert IDs and vision_correction a strong
+    # preference for low expert IDs so toggling image_mask[0] deterministically flips row 0's routing.
+    base_corr = torch.linspace(-4.0, 4.0, num_experts, dtype=torch.float32, device=device)
+    vis_corr = torch.linspace(12.0, -12.0, num_experts, dtype=torch.float32, device=device)
+    layer_w.experts.correction.copy_(base_corr)
+    layer_w.experts.vision_correction.copy_(vis_corr)
+
+    # Second weight view with vision_correction folded directly into correction (oracle for masked row 0).
+    folded_experts = replace(
+        layer_w.experts,
+        correction=(base_corr + vis_corr).contiguous(),
+        vision_correction=None,
+    )
+    folded_w = replace(layer_w, experts=folded_experts)
+
+    gen = torch.Generator(device=device).manual_seed(4902)
+    attn_out = (torch.randn((tokens, 64, 512), generator=gen, device=device) * 0.1).bfloat16().contiguous()
+    resid_in = (torch.randn((tokens, 4, 5120), generator=gen, device=device) * 0.15).bfloat16().contiguous()
+
+    arena = ScratchArena(device, overlap=False)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="pd-image-mask-tp1",
+        workload_schema="decode-image-mask-tp1",
+        numerical_policy="checkpoint",
+        autotune_effort="off",
+        compile_workers=4,
+    ) as session:
+        session.register_scratch(arena)
+        info_masked = inspect_persistent_decode_layer(
+            layer_w,
+            text_config=cfg.text,
+            shard=shard,
+            tokens=tokens,
+            mode="decode",
+            runtime=None,
+            device=device,
+            has_image_mask=True,
+            fuse_inv_rope=False,
+            top_k=top_k,
+        )
+        assert info_masked is not None
+        spec_m, tensors_m, _ = info_masked
+        assert spec_m.has_image_bias is True
+        pd_masked = PreparedPersistentDecodeLayer(
+            spec_m,
+            tensors_m,
+            runtime=None,
+            epilogue_mode=EPILOGUE_POST_ONLY,
+            has_attn_fn=True,
+            run_ffn_fn=True,
+        )
+        assert pd_masked.has_image_bias is True
+        assert pd_masked.image_bias is not None
+        pd_masked.declare_plans(session, workspace=arena, name="pd_masked")
+
+        info_folded = inspect_persistent_decode_layer(
+            folded_w,
+            text_config=cfg.text,
+            shard=shard,
+            tokens=tokens,
+            mode="decode",
+            runtime=None,
+            device=device,
+            has_image_mask=False,
+            fuse_inv_rope=False,
+            top_k=top_k,
+        )
+        assert info_folded is not None
+        spec_f, tensors_f, _ = info_folded
+        assert spec_f.has_image_bias is False
+        pd_folded = PreparedPersistentDecodeLayer(
+            spec_f,
+            tensors_f,
+            runtime=None,
+            epilogue_mode=EPILOGUE_POST_ONLY,
+            has_attn_fn=True,
+            run_ffn_fn=True,
+        )
+        pd_folded.declare_plans(session, workspace=arena, name="pd_folded")
+
+        session.tune(show_progress=False)
+        arena.release_preparation()
+
+        mask_row0 = torch.tensor([True, False, False, False], dtype=torch.bool, device=device)
+        mask_none = torch.zeros((tokens,), dtype=torch.bool, device=device)
+
+        out_row0, mix_row0, *_ = pd_masked(attn_out, resid_in, image_mask=mask_row0)
+        out_none, mix_none, *_ = pd_masked(attn_out, resid_in, image_mask=mask_none)
+        out_oracle, mix_oracle, *_ = pd_folded(attn_out, resid_in)
+        torch.cuda.synchronize(device)
+
+        # Row 0 must actively respond to image_mask[0]=True (routing shift via vision_correction),
+        # while unmasked rows 1..3 remain bit-identical.
+        row0_diff = float((out_row0[0].float() - out_none[0].float()).abs().max().item())
+        assert row0_diff > 1e-2, f"expected vision_correction sensitivity on row 0, got max_diff={row0_diff}"
+        assert torch.equal(out_row0[1:], out_none[1:])
+        assert torch.equal(mix_row0[1:], mix_none[1:])
+
+        # Row 0 with image_mask[0]=True must match the folded-bias oracle (correction + vision_correction).
+        _assert_close_cos(out_row0[0], out_oracle[0], label="image_mask row 0 vs folded oracle", min_cos=0.9999, max_rel_l2=1e-2)
+        _assert_close_cos(mix_row0[0], mix_oracle[0], label="image_mask mix row 0 vs folded oracle", min_cos=0.9999, max_rel_l2=1e-2)
 
 
 # ---------------------------------------------------------------------------
@@ -905,6 +1055,7 @@ def test_prepared_decoder_multilayer_chain_aux_final_norm_aot_and_cudagraph_tp1(
 
     ref_session, ref_dec, _, _ = build_decoder(enable_pd=False)
     pd_session, pd_dec, _, _ = build_decoder(enable_pd=True)
+    eager_pd_session, eager_pd_dec, _, _ = build_decoder(enable_pd=True)
     try:
         # Verify zero runtime compilation inside session.capture() + Ignition AOT compile_forward!
         out_h = torch.empty((batch, 5120), dtype=torch.bfloat16, device=device)
@@ -922,6 +1073,7 @@ def test_prepared_decoder_multilayer_chain_aux_final_norm_aot_and_cudagraph_tp1(
             compiled_pd()
         torch.cuda.synchronize(device)
         ref_h, ref_l, ref_a, _ = ref_dec(md)
+        eager_h, eager_l, eager_a, _ = eager_pd_dec(md)
         torch.cuda.synchronize(device)
 
         # 4 stacked layers with native MXFP8 WO-B/ShDown vs BF16 reference compound by sqrt(4) (~0.14 rel_l2);
@@ -929,12 +1081,19 @@ def test_prepared_decoder_multilayer_chain_aux_final_norm_aot_and_cudagraph_tp1(
         _assert_close_cos(out_h, ref_h, label="Decoder chain eager hidden", min_cos=0.985, max_rel_l2=0.17)
         _assert_close_cos(out_l, ref_l, label="Decoder chain eager logits", min_cos=0.985, max_rel_l2=0.17)
         _assert_close_cos(out_a, ref_a, label="Decoder chain eager aux (write_stream_mean)", min_cos=0.992, max_rel_l2=0.12)
+        assert torch.equal(out_h, eager_h), "AOT compiled persistent hidden must match independent eager persistent run"
+        assert torch.equal(out_l, eager_l), "AOT compiled persistent logits must match independent eager persistent run"
+        assert torch.equal(out_a, eager_a), "AOT compiled persistent aux must match independent eager persistent run"
 
-        # Capture into CUDA graph and replay 6 iterations with changing token_ids & positions!
+        # Capture into CUDA graph (keep both eager_pd_dec and ref_dec cache states aligned with capture run)
+        # and replay 6 iterations with changing token_ids & positions!
         graph = torch.cuda.CUDAGraph()
         try:
             with pd_session.capture(), torch.cuda.graph(graph):
                 compiled_pd()
+            ref_dec(md)
+            eager_pd_dec(md)
+            torch.cuda.synchronize(device)
             for step in range(6):
                 md.token_ids.add_(7).remainder_(1000).add_(4)
                 md.starts.add_(1)
@@ -948,14 +1107,20 @@ def test_prepared_decoder_multilayer_chain_aux_final_norm_aot_and_cudagraph_tp1(
                 after_alloc = torch.cuda.memory_stats(device)["allocation.all.allocated"]
                 assert after_alloc == before_alloc, f"replay {step}: unexpected CUDA allocation"
 
+                # Compare against BOTH unfused reference AND independent eager persistent oracle!
                 ref_h, ref_l, ref_a, _ = ref_dec(md)
+                eager_h, eager_l, eager_a, _ = eager_pd_dec(md)
                 torch.cuda.synchronize(device)
                 _assert_close_cos(out_h, ref_h, label=f"Decoder CUDAGraph replay {step} hidden", min_cos=0.985, max_rel_l2=0.17)
                 _assert_close_cos(out_l, ref_l, label=f"Decoder CUDAGraph replay {step} logits", min_cos=0.985, max_rel_l2=0.17)
                 _assert_close_cos(out_a, ref_a, label=f"Decoder CUDAGraph replay {step} aux", min_cos=0.992, max_rel_l2=0.12)
+                assert torch.equal(out_h, eager_h), f"replay {step}: graph hidden diverged from eager persistent oracle"
+                assert torch.equal(out_l, eager_l), f"replay {step}: graph logits diverged from eager persistent oracle"
+                assert torch.equal(out_a, eager_a), f"replay {step}: graph aux diverged from eager persistent oracle"
         finally:
             graph.reset()
     finally:
+        eager_pd_session.__exit__(None, None, None)
         pd_session.__exit__(None, None, None)
         ref_session.__exit__(None, None, None)
 
@@ -1199,7 +1364,216 @@ def test_prepared_layer_trellismx_p8_3stage_pdl_parity_and_cudagraph_tp1(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# 5. Multi-GPU TP=3 (Rank-2 padded WO!) & TP=4 (W4A8 Dense, CSF & TrellisMX P8)
+# 5. Active-SM capture metadata & same-cubin reduced-grid parity (W4A8 & TrellisMX P8)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend_kind", ["w4a8", "trellismx_p8"])
+@torch.no_grad()
+def test_persistent_decode_reduced_grid_capture_and_same_cubin_parity_tp1(tmp_path, backend_kind: str):
+    """Compile once on full SM120 GPU, then capture & replay the exact compiled cubin across
+    reduced active-SM budgets (smaller-SM SKUs, Green Context partitions, and minimum CTA floor),
+    asserting recorded min_compute_sms, cooperative policy consistency, reduced gridDimX, zero
+    extra compilation, and exact numerical parity."""
+    _require_sm120(1)
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    shard = TensorParallelShard(0, 1)
+    is_tmx = backend_kind == "trellismx_p8"
+    tokens, num_experts, top_k = 4, 32, 6
+    physical_sms = int(get_active_sm_count(device))
+    assert physical_sms >= 16
+
+    tmx_root = None
+    if is_tmx:
+        tmx_root = _write_synthetic_trellismx_sidecar(
+            tmp_path, num_layers=1, num_experts=num_experts, seed=9601
+        )
+    cfg = _make_model_config(num_layers=1, num_experts=num_experts, top_k=top_k, aux_layers=())
+    layer_w = _build_layer_weights(
+        layer_idx=0,
+        shard=shard,
+        device=device,
+        seed=9602,
+        num_experts=num_experts,
+        top_k=top_k,
+        trellismx_root=tmx_root,
+    )
+
+    gen = torch.Generator(device=device).manual_seed(9603)
+    attn_out = (torch.randn((tokens, 64, 512), generator=gen, device=device) * 0.1).bfloat16().contiguous()
+    resid_in = (torch.randn((tokens, 4, 5120), generator=gen, device=device) * 0.15).bfloat16().contiguous()
+
+    arena = ScratchArena(device, overlap=False)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint=f"pd-reduced-grid-{backend_kind}",
+        workload_schema=f"decode-reduced-grid-{backend_kind}",
+        numerical_policy="checkpoint",
+        autotune_effort="off",
+        compile_workers=4,
+    ) as session:
+        session.register_scratch(arena)
+        info = inspect_persistent_decode_layer(
+            layer_w,
+            text_config=cfg.text,
+            shard=shard,
+            tokens=tokens,
+            mode="decode",
+            runtime=None,
+            device=device,
+            fuse_inv_rope=False,
+            top_k=top_k,
+        )
+        assert info is not None
+        spec, tensors, p8_att = info
+        assert spec.backend == backend_kind
+        pd = PreparedPersistentDecodeLayer(
+            spec,
+            tensors,
+            runtime=None,
+            p8_attachment=p8_att,
+            epilogue_mode=EPILOGUE_POST_ONLY,
+            has_attn_fn=True,
+            run_ffn_fn=True,
+        )
+        pd.declare_plans(session, workspace=arena, name=f"pd_rg.{backend_kind}")
+        session.tune(show_progress=False)
+        arena.release_preparation()
+
+        # Full-device eager oracle (single compiled specialization).
+        full_resid, full_mix, *_ = pd(attn_out, resid_in)
+        torch.cuda.synchronize(device)
+        full_resid = full_resid.clone()
+        full_mix = full_mix.clone()
+
+        # Record compiled runner object identity so we prove zero recompilation across reduced grids.
+        initial_runners = dict(pd._runners)
+        sm_budgets = [s for s in (40, 16, 4, 1) if s < physical_sms]
+        assert sm_budgets, f"expected reduced SM budgets below physical_sms={physical_sms}"
+
+        for sm_limit in sm_budgets:
+            out_r = torch.empty_like(full_resid)
+            out_m = torch.empty_like(full_mix)
+
+            def _step():
+                r, mx, *_ = pd(attn_out, resid_in)
+                out_r.copy_(r)
+                out_m.copy_(mx)
+
+            with limit_active_sm_count(sm_limit, device=device):
+                graph = torch.cuda.CUDAGraph(keep_graph=True)
+                try:
+                    # session.capture() freezes kernel resolution -> any extra compilation fails closed!
+                    with (
+                        session.capture(),
+                        track_capture_min_compute_sms() as sm_tracker,
+                        _static_triton.track_capture_cooperative_policies() as policy_tracker,
+                    ):
+                        with torch.cuda.graph(graph):
+                            _step()
+                    torch.cuda.synchronize(device)
+
+                    # 1. Recorded min_compute_sms tracks the reduced active-SM partition budget
+                    #    (never pinned to the full export GPU's physical SM count).
+                    assert sm_tracker["min_compute_sms"] == sm_limit, (
+                        f"{backend_kind} sm_limit={sm_limit}: expected min_compute_sms={sm_limit}, "
+                        f"got {sm_tracker['min_compute_sms']} (physical_sms={physical_sms})"
+                    )
+
+                    # 2. Inspect captured CUgraph kernel nodes: verify cooperative policy contract
+                    #    and confirm the persistent launch grid actually shrank to the reduced SM budget.
+                    raw_graph = cuda_drv.CUgraph(int(graph.raw_cuda_graph()))
+                    err, _, count = cuda_drv.cuGraphGetNodes(raw_graph)
+                    assert err == cuda_drv.CUresult.CUDA_SUCCESS and count > 0
+                    err, nodes, _ = cuda_drv.cuGraphGetNodes(raw_graph, count)
+                    assert err == cuda_drv.CUresult.CUDA_SUCCESS
+                    kernel_grids: list[int] = []
+                    for node in nodes:
+                        err_t, ntype = cuda_drv.cuGraphNodeGetType(node)
+                        if (
+                            err_t != cuda_drv.CUresult.CUDA_SUCCESS
+                            or ntype != cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+                        ):
+                            continue
+                        err_p, params = cuda_drv.cuGraphKernelNodeGetParams(node)
+                        assert err_p == cuda_drv.CUresult.CUDA_SUCCESS
+                        func_id = int(params.func)
+                        kernel_grids.append(int(params.gridDimX))
+                        err_a, attr = cuda_drv.cuGraphKernelNodeGetAttribute(
+                            node, cuda_drv.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+                        )
+                        is_coop = err_a == cuda_drv.CUresult.CUDA_SUCCESS and int(attr.cooperative) == 1
+                        if is_coop:
+                            assert policy_tracker.get(func_id) == "clamp_largest_axis"
+                        else:
+                            # Heliopause rejects cooperative_grid_policy on non-cooperative kernels.
+                            assert func_id not in policy_tracker
+
+                    assert kernel_grids, f"{backend_kind} sm_limit={sm_limit}: no kernel nodes captured"
+                    # Every persistent runner launches exact grid_ctas = sm_limit * bpsm.
+                    if backend_kind == "w4a8":
+                        r_w4 = pd._runners[(False, 0)]
+                        exp_bpsm = min(
+                            int(r_w4.kernel.target_ctas_per_sm),
+                            int(r_w4.measured_blocks_per_sm or 1),
+                        )
+                        assert kernel_grids == [sm_limit * exp_bpsm], (
+                            f"w4a8 sm_limit={sm_limit}: expected exact reduced grid "
+                            f"{[sm_limit * exp_bpsm]}, got {kernel_grids}"
+                        )
+                    else:
+                        r_pre, r_post = pd._runners[(False, 0)]
+                        pre_bpsm = min(
+                            int(r_pre.kernel.target_ctas_per_sm),
+                            int(r_pre.measured_blocks_per_sm or 1),
+                        )
+                        post_bpsm = min(
+                            int(r_post.kernel.target_ctas_per_sm),
+                            int(r_post.measured_blocks_per_sm or 1),
+                        )
+                        assert sm_limit * pre_bpsm in kernel_grids, (
+                            f"trellismx_p8 sm_limit={sm_limit}: pre grid {sm_limit * pre_bpsm} not in {kernel_grids}"
+                        )
+                        assert sm_limit * post_bpsm in kernel_grids, (
+                            f"trellismx_p8 sm_limit={sm_limit}: post grid {sm_limit * post_bpsm} not in {kernel_grids}"
+                        )
+                        assert max(kernel_grids) < physical_sms * max(pre_bpsm, post_bpsm), (
+                            f"trellismx_p8 sm_limit={sm_limit}: unexpected full-GPU grid in {kernel_grids}"
+                        )
+
+                    # 3. Replay twice on the reduced grid with zero allocations & verify parity vs full-grid oracle!
+                    for _ in range(2):
+                        out_r.zero_()
+                        out_m.zero_()
+                        before_alloc = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                        graph.replay()
+                        torch.cuda.synchronize(device)
+                        after_alloc = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                        assert after_alloc == before_alloc
+                        _assert_close_cos(
+                            out_r,
+                            full_resid,
+                            label=f"{backend_kind} reduced-grid sm={sm_limit} resid",
+                            min_cos=0.9999,
+                            max_rel_l2=5e-3,
+                        )
+                        _assert_close_cos(
+                            out_m,
+                            full_mix,
+                            label=f"{backend_kind} reduced-grid sm={sm_limit} pre_mix",
+                            min_cos=0.99999,
+                            max_rel_l2=1e-3,
+                        )
+                finally:
+                    graph.reset()
+
+        # Confirm zero runner replacement / recompilation across all reduced SM budgets.
+        assert pd._runners == initial_runners
+
+
+# ---------------------------------------------------------------------------
+# 6. Multi-GPU TP=3 (Rank-2 padded WO!) & TP=4 (W4A8 Dense, CSF & TrellisMX P8)
 # ---------------------------------------------------------------------------
 
 
@@ -1209,6 +1583,7 @@ def _tp_worker(
     port: int,
     backend_kind: str,  # "w4a8_dense" | "w4a8_csf" | "trellismx_p8"
     tokens: int,
+    inter_global: int,
     trellismx_dir: str | None,
 ) -> None:
     torch.cuda.set_device(rank)
@@ -1238,7 +1613,7 @@ def _tp_worker(
         num_experts=num_experts,
         aux_layers=(num_layers - 1,) if not is_tmx else (),
     )
-    routed_inter_global = 2048 if (is_tmx and world_size == 4) else 2304
+    routed_inter_global = int(inter_global)
     tmx_path = Path(trellismx_dir) if trellismx_dir is not None else None
     layer_ws = tuple(
         _build_layer_weights(
@@ -1254,6 +1629,23 @@ def _tp_worker(
         )
         for i in range(num_layers)
     )
+    if is_tmx:
+        from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
+
+        inter_local = routed_inter_global // world_size
+        expect_inline = (inter_local % 128) == 0
+        for lw in layer_ws:
+            att = trellismx_p8_attachment(lw.experts.experts).require_live()
+            opts_dict = att.options.as_dict()
+            prog_spec = att.program_spec()
+            assert bool(opts_dict["csf_inline_scales"]) is expect_inline, (
+                f"TP{world_size} inter_local={inter_local}: unexpected csf_inline_scales={opts_dict['csf_inline_scales']}"
+            )
+            assert bool(opts_dict["small_m_scheduler"]) is expect_inline, (
+                f"TP{world_size} inter_local={inter_local}: unexpected small_m_scheduler={opts_dict['small_m_scheduler']}"
+            )
+            assert bool(prog_spec.csf_inline_scales) is expect_inline
+            assert bool(prog_spec.small_m_scheduler) is expect_inline
     md = _make_decode_metadata(tokens, batch=batch, device=device, seed=12000 + tokens)
     gen = torch.Generator(device="cpu").manual_seed(13000 + tokens)
     resid_in = (torch.randn((tokens, 4, 5120), generator=gen) * 0.15).bfloat16().to(device)
@@ -1425,36 +1817,43 @@ def _tp_worker(
 
 
 @pytest.mark.parametrize(
-    ("world_size", "backend_kind", "tokens"),
+    ("world_size", "backend_kind", "tokens", "inter_global"),
     [
-        (3, "w4a8_dense", 4),
-        (3, "w4a8_dense", 16),
-        (4, "w4a8_dense", 4),
-        (4, "w4a8_csf", 4),
-        (3, "trellismx_p8", 4),
-        (4, "trellismx_p8", 4),
+        (3, "w4a8_dense", 4, 2304),
+        (3, "w4a8_dense", 16, 2304),
+        (4, "w4a8_dense", 4, 2304),
+        (4, "w4a8_csf", 4, 2304),
+        (3, "trellismx_p8", 4, 2304),
+        (4, "trellismx_p8", 4, 2048),
     ],
 )
 def test_multigpu_tp3_tp4_persistent_decode_parity_and_cudagraph(
-    world_size: int, backend_kind: str, tokens: int
+    world_size: int, backend_kind: str, tokens: int, inter_global: int
 ):
     _require_sm120(world_size)
     tmx_dir = ""
-    tmp_ctx = None
-    if backend_kind == "trellismx_p8":
-        tmp_ctx = tempfile.TemporaryDirectory(prefix="ds41_pd_tmx_")
-        _write_synthetic_trellismx_sidecar(
-            Path(tmp_ctx.name),
-            num_layers=2,
-            num_experts=32,
-            inter_global=2048 if world_size == 4 else 2304,
-            seed=14000 + world_size,
-        )
-        tmx_dir = tmp_ctx.name
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="ds41_pd_tp_")
+    procs: list[subprocess.Popen] = []
+    log_handles: list = []
+    log_paths: list[Path] = []
     try:
+        tmp_root = Path(tmp_ctx.name)
+        if backend_kind == "trellismx_p8":
+            tmx_sub = tmp_root / "sidecar"
+            _write_synthetic_trellismx_sidecar(
+                tmx_sub,
+                num_layers=2,
+                num_experts=32,
+                inter_global=inter_global,
+                seed=14000 + world_size + inter_global,
+            )
+            tmx_dir = str(tmx_sub)
         port = _free_port()
-        procs: list[subprocess.Popen] = []
         for rank in range(world_size):
+            log_path = tmp_root / f"rank-{rank}.log"
+            log_paths.append(log_path)
+            fh = log_path.open("w", encoding="utf-8")
+            log_handles.append(fh)
             cmd = [
                 sys.executable,
                 str(Path(__file__).resolve()),
@@ -1463,21 +1862,181 @@ def test_multigpu_tp3_tp4_persistent_decode_parity_and_cudagraph(
                 str(port),
                 backend_kind,
                 str(tokens),
+                str(inter_global),
                 tmx_dir,
             ]
-            procs.append(
-                subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            )
+            procs.append(subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT))
+
+        deadline = time.monotonic() + 240.0
+        timed_out = False
+        for proc in procs:
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                break
+
+        if timed_out:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.terminate()
+            for proc in procs:
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+
+        for fh in log_handles:
+            fh.close()
+        log_handles.clear()
+
         failures: list[str] = []
         for rank, proc in enumerate(procs):
-            out, err = proc.communicate(timeout=210)
-            if proc.returncode != 0:
-                failures.append(f"rank {rank} rc={proc.returncode}\nSTDOUT:\n{out}\nSTDERR:\n{err}")
+            if timed_out or proc.returncode != 0:
+                log_text = log_paths[rank].read_text(encoding="utf-8", errors="replace") if log_paths[rank].exists() else ""
+                failures.append(f"rank {rank} rc={proc.returncode} (timed_out={timed_out})\n{log_text}")
         if failures:
-            pytest.fail(f"TP{world_size} {backend_kind} M={tokens} failed:\n" + "\n---\n".join(failures))
+            pytest.fail(
+                f"TP{world_size} {backend_kind} M={tokens} inter={inter_global} failed:\n"
+                + "\n---\n".join(failures)
+            )
     finally:
-        if tmp_ctx is not None:
-            tmp_ctx.cleanup()
+        for proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        for fh in log_handles:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        tmp_ctx.cleanup()
+
+
+def test_trellismx_tp4_inter2304_options_and_fail_closed_cuda():
+    """Exercise TP=4 TrellisMX inter=2304 (inter_local=576, non-128-multiple) on SM120.
+
+    Verifies:
+    1. ``ds41_inline_csf_options(local_intermediate=576)`` disables ``csf_inline_scales``
+       and ``small_m_scheduler`` (while 128-aligned 768/512 enable both).
+    2. ``P8NativeTPMoE`` + ``persist_p8_runtime_fields`` constructs and persists dense
+       ``w13_sfb``/``w2_sfb`` (``w13_csf_payload=None``) cleanly on SM120 for ``inter_local=576``.
+    3. ``load_ds41_trellis_experts(..., world_size=4, global_intermediate_size=2304)`` fails
+       closed in ``b12x.moe.fused_moe.planning.plan_weights`` because coupled-H512-H128
+       requires complete 128-channel post-Hadamard blocks (``576 % 128 != 0``).
+    4. ``TieredExpertExtentPacker.ingest_trellismx_layer`` on CUDA also forces
+       ``csf_inline_scales=False, small_m_scheduler=False`` at ``inter_local=576`` and
+       ``prepare_trellismx_p8_external_experts`` fails closed on the same extent check.
+    """
+    _require_sm120(1)
+    from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_p8_external_experts
+    from b12x.moe.fused_moe.trellismx_p8_runtime import P8NativeTPMoE, P8TensorSource
+    from hyperflare_recipes.components.tiered_moe.packer import (
+        TieredExpertExtentPacker,
+        TieredMoeConfig,
+        persist_p8_runtime_fields,
+    )
+    from hyperflare_recipes.recipes.deepseek41.trellismx import (
+        ds41_inline_csf_options,
+        load_trellismx_layer_payload,
+    )
+
+    device = torch.device("cuda:0")
+    opts_576 = ds41_inline_csf_options(local_intermediate=576)
+    assert opts_576.csf_inline_scales is False
+    assert opts_576.small_m_scheduler is False
+    assert ds41_inline_csf_options(local_intermediate=768).csf_inline_scales is True
+    assert ds41_inline_csf_options(local_intermediate=512).small_m_scheduler is True
+
+    with tempfile.TemporaryDirectory(prefix="ds41_tmx_tp4_576_") as tmp_dir:
+        sidecar_root = Path(tmp_dir) / "sidecar"
+        _write_synthetic_trellismx_sidecar(
+            sidecar_root, num_layers=1, num_experts=32, inter_global=2304, seed=15123
+        )
+        src = resolve_trellismx_source(sidecar_root, world_size=4, num_layers=1)
+        assert src is not None and src.target_world_size == 4
+
+        # 1. P8NativeTPMoE + persist_p8_runtime_fields at inter_local=576 (dense SFB, no CSF payload).
+        cpu_tensors, metadata = load_trellismx_layer_payload(src, layer=0, rank=1)
+        rt = P8NativeTPMoE(
+            P8TensorSource(cpu_tensors, metadata),
+            layer=0,
+            tp_rank=1,
+            world_size=4,
+            device=device,
+            topk=6,
+            hidden=5120,
+            intermediate=576,
+            swiglu_limit=10.0,
+            options=opts_576,
+        )
+        assert rt.csf_inline_scales is False
+        assert rt.small_m_scheduler is False
+        assert getattr(rt, "w13_csf_payload", None) is None
+        assert getattr(rt, "w2_csf_payload", None) is None
+        assert rt.w13_sfb is not None and rt.w2_sfb is not None
+        persist_p8_runtime_fields(rt, include_streams=True)
+        del rt
+
+        # 2. Resident load_ds41_trellis_experts fails closed at b12x plan_weights post-Hadamard block check.
+        with pytest.raises(ValueError, match="complete post-Hadamard blocks"):
+            load_ds41_trellis_experts(
+                src,
+                layer=0,
+                rank=1,
+                world_size=4,
+                hidden_size=5120,
+                global_intermediate_size=2304,
+                num_experts=32,
+                top_k=6,
+                swiglu_limit=10.0,
+                device=device,
+            )
+
+        # 3. TieredExpertExtentPacker.ingest_trellismx_layer forces (False, False) at inter=576 even if
+        # caller passes aligned options, and prepare_trellismx_p8_external_experts fails closed on extent.
+        cfg = TieredMoeConfig(
+            num_layers=1,
+            num_experts=32,
+            hidden_size=5120,
+            intermediate_size=576,
+            top_k=6,
+            extents_dir=Path(tmp_dir) / "offload",
+            predictor_mode="none",
+            rank=1,
+            world_size=4,
+        )
+        packer = TieredExpertExtentPacker(cfg)
+        lay = packer.ingest_trellismx_layer(
+            0,
+            lambda layer_idx, load_streams=True: load_trellismx_layer_payload(
+                src, layer=layer_idx, rank=1, load_streams=load_streams
+            ),
+            global_intermediate_size=2304,
+            swiglu_limit=10.0,
+            device=device,
+            manifest_sha256=src.manifest_sha256,
+            options=ds41_inline_csf_options(),  # aligned defaults -> packer.py:2992 overrides to False, False
+        )
+        assert lay.p8_runtime.csf_inline_scales is False
+        assert lay.p8_runtime.small_m_scheduler is False
+        assert getattr(lay.p8_runtime, "w13_csf_payload", None) is None
+        with pytest.raises(ValueError, match="complete post-Hadamard blocks|requires runtime\\.csf_inline_scales"):
+            prepare_trellismx_p8_external_experts(
+                lay.p8_runtime,
+                lay.sidecar_metadata,
+                top_k=6,
+                global_intermediate_size=2304,
+            )
 
 
 if __name__ == "__main__":
@@ -1488,7 +2047,8 @@ if __name__ == "__main__":
             port=int(sys.argv[3]),
             backend_kind=str(sys.argv[4]),
             tokens=int(sys.argv[5]),
-            trellismx_dir=sys.argv[6] or None,
+            inter_global=int(sys.argv[6]),
+            trellismx_dir=sys.argv[7] or None,
         )
     except BaseException:
         traceback.print_exc()

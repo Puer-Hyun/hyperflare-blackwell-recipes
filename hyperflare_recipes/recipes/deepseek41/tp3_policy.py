@@ -519,7 +519,7 @@ class DecodeFusionPolicy:
     # SM120 persistent post-attention decode megakernel (b12x.decode: W4A8 MXFP4 & TrellisMX P8).
     persistent_decode: bool = False
     persistent_decode_max_tokens: int = 128
-    persistent_decode_wire_mode: str = "bf16"  # "bf16" | "hybrid_mxfp8_ag"
+    persistent_decode_wire_mode: str = "bf16"
 
     # Paced Blackwell TMA L2 weight prefetch overlapped with RoCE wait and attention.
     roce_l2_prefetch: bool = False
@@ -556,9 +556,9 @@ class DecodeFusionPolicy:
             raise ValueError(
                 f"persistent_decode_max_tokens must be in 0..128, got {self.persistent_decode_max_tokens!r}"
             )
-        if self.persistent_decode_wire_mode not in ("bf16", "hybrid_mxfp8_ag"):
+        if self.persistent_decode_wire_mode != "bf16":
             raise ValueError(
-                f"persistent_decode_wire_mode must be 'bf16' or 'hybrid_mxfp8_ag', got {self.persistent_decode_wire_mode!r}"
+                f"persistent_decode_wire_mode must be 'bf16', got {self.persistent_decode_wire_mode!r}"
             )
 
     def pin_small_qproj_plans(self) -> dict[str, dict[str, Any]]:
@@ -1162,7 +1162,7 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
-                persistent_decode=True,
+                persistent_decode=not is_sm121,
                 persistent_decode_max_tokens=128,
                 persistent_decode_wire_mode="bf16",
             )

@@ -120,6 +120,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     offload.
   - *SM120 TP4 high-concurrency (text serving qualified at TP4; higher concurrency and packed-prefill / vocabulary-parallel combinations tracked in [docs/TODO.txt](../TODO.txt)):*
     supports up to C=64 with packed prefill and vocabulary-parallel sampling.
+  - *SM120 persistent post-attention decode (`DecodeFusionPolicy.persistent_decode`):*
+    fuses WO projection, lagged mHC residual updates, router, shared expert,
+    routed experts (single-launch W4A8 MXFP4 dense or inline CSF, or 3-stage
+    PDL TrellisMX P8), PCIe Lamport tile AllReduce, and next-layer pre-attention
+    normalization/MXFP8 handoff through `b12x.decode` (`persistent_decode_max_tokens=128`,
+    `persistent_decode_wire_mode="bf16"`). Enabled by default on SM120 PCIe
+    resident TP3/TP4 MXFP4 and SM120 resident TrellisMX (`TP=1..4`) profiles,
+    and disabled on SM103, SM121, RoCE, and tiered offload profiles.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
     atoms across offloaded and resident deployments, apply the same host-staging
