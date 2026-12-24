@@ -713,6 +713,7 @@ class PreparedGlm54Stack:
         max_cache_pages: int | None = None,
         vocabulary_parallel: bool = False,
         scoring=None,
+        vision=None,
         sample: bool = True,
         position_axes: int = 3,
         record_swa: bool = False,
@@ -766,6 +767,7 @@ class PreparedGlm54Stack:
         self.state = state
         self.metadata: DecoderMetadata | None = metadata
         self.mode = mode
+        self.vision = vision
         self.sample = bool(sample)
         self.full_feedback = feedback is not None
         self.need_final_norm = self.sample or self.full_feedback or scoring is not None
@@ -1126,6 +1128,8 @@ class PreparedGlm54Stack:
         hidden = self._embed(metadata)
         if self._tiered_moe is not None and self.mode == "decode":
             self._tiered_moe.embed_prefetch(hidden, num_valid_tokens)
+        if self.vision is not None:
+            self.vision.inject(metadata, hidden)
 
         # 1. Prelude layers 0 .. loop_start - 1.
         topk_indices: torch.Tensor | None = None
