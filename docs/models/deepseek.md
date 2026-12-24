@@ -109,6 +109,21 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
+  - `--dcp` / `--dcp-degree N`: opt-in grouped-superpage decode context
+    parallelism (`D in {2, 3, 4}`, `1` to disable; `page_tokens = 128 * D` with
+    `GROUP_TOKENS = 16` chunk interleaving and `tokens_per_record = ratio * D`).
+    Uses opt-in `--dcp` / `--dcp-degree` (default off) rather than shared
+    default-on `--no-context-parallel` / `--dcp-size` to leave non-DCP
+    DeepSeek V4.1 preparation unchanged. Under DCP (`D > 1`), paged latent and
+    index `HistoryRegion` planes are marked `replicated=False` (per-rank
+    sharded), while non-DCP (`D = 1`) preserves `replicated=True`. Admits
+    single-host PCIe SM120 TP2/TP3/TP4 Target + DSpark only (`--dcp-degree` must
+    divide TP world size, e.g. `2` or `4` on TP4; rejects DFly2, SM103, SM121,
+    and cross-host RoCE). Context must be aligned to `128 * D` (e.g. `1,048,320` for
+    `D=3`), and `staged_row_shard_max_tokens` is set to `0` under DCP.
+    Exported-core qualification across supported single-host PCIe SM120
+    topologies (TP2/TP3/TP4 DCP2/3/4, EXL3/TrellisMX DCP) is tracked in
+    [docs/TODO.txt](../TODO.txt).
 - **SM120 TP3 / TP4 and TrellisMX status (implemented, pending locked-environment qualification):**
   On single-host SM120 PCIe, `DeepSeek41TP3Policy` implements typed, frozen
   placement/schedule/fusion policies derived from hardware topology and explicit
@@ -136,6 +151,15 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     DMA (`rs_only_dma=True`, `non_ar_packed_prefill_max_tokens=1024`) on TP2
     and TP3 resident profiles, and apply per-half resident Engram projection
     (`engram.projection_half`) and in-place prefill Engram residual mixing.
+- **Integrated GPU preparation memory (`SM121` / unified memory):** On
+  integrated CUDA GPUs, `deepseek41` releases clean file-backed OS page cache
+  (`ignition.preparation.host_memory.release_page_cache`) for base and DFly2
+  checkpoint shards after weight loading and for each layer's TrellisMX
+  sidecar file(s) after reading them so cached shard pages do not count against
+  unified free memory during tuning, compilation, and capture. Tight integrated
+  preparation budgets (`0` bytes tuning-growth reserve and `256 MiB`
+  compile-worker device budget) apply on integrated GPUs for EXL3 checkpoints,
+  TP3 exports, and TP2 resident TrellisMX exports (non-offload).
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

@@ -88,6 +88,32 @@ def test_tether_ple_lookup_has_only_one_candidate():
             assert [candidate.backend for _, candidate in plan.contract.iterate(space)] == ["triton"]
 
 
+def test_glm54_fixed_plans_have_only_one_candidate():
+    """Verify GLM-5.4 fixed allowlisted plans expose a single backend candidate."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from b12x.attention import sparse_mla
+    from b12x.attention._shared import mrope
+    from b12x.attention.dsa_indexer import glm_unpooled
+
+    with FakeTensorMode():
+        latent = torch.empty((4, 512), dtype=torch.bfloat16, device="cuda:0")
+        k_pe = torch.empty((4, 64), dtype=torch.bfloat16, device="cuda:0")
+        cache = torch.empty((2, 64, 656), dtype=torch.uint8, device="cuda:0")
+        slots = torch.empty((4,), dtype=torch.int64, device="cuda:0")
+        writer_plan = sparse_mla.plan_glm_nsa_cache_writer(latent, k_pe, cache, slots)
+    assert len(tuple(writer_plan.contract.iterate(writer_plan.contract.configure(writer_plan.query, device=None)))) == 1
+
+    for plan in (
+        glm_unpooled.plan_write_keys("cuda:0"),
+        glm_unpooled.plan_prepare_queries("cuda:0"),
+        mrope.plan_mrope(device="cuda:0", position_axes=3),
+        mrope.plan_mrope(device="cuda:0", position_axes=1),
+    ):
+        space = plan.contract.configure(plan.query, device=None)
+        assert [candidate.backend for _, candidate in plan.contract.iterate(space)] == ["triton"]
+
+
 # Fixed or pinned declarations and collectives with plan-owned benchmarks.
 # Scope entries to exact per-owner/plan counts, not a file: adding a
 # benchmark to one declaration makes its allowlist entry stale and fails the
@@ -143,7 +169,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
     "components.rms_norm": {"PreparedTorchRMSNorm": 1},
     "components.row_ownership": {
         "PreparedCandidateOwnerStage": 1,
-        "PreparedOwnedRowAllGather": 2,
+        "PreparedOwnedRowAllGather": 1,
     },
     "components.row_topk": {"PreparedRowTopK": 1},
     "components.sm103_mhc_overlap": {
@@ -153,11 +179,12 @@ _REVIEWED: dict[str, dict[str, int]] = {
     "components.sm103_router": {"declare_sm103_router_plans:plan": 1},
     "components.sparse_mla": {
         "PreparedLatentCacheWriter": 1,
+        "PreparedGlmNsaLatentCacheWriter": 1,
         "PreparedSparseMLA": 1,
     },
     "components.sparse_mla_sm103": {"_CakeAttention": 1},
     "components.tiered_moe.experts": {
-        "PreparedTieredRoutedExperts:dp_plan": 2,  # combine and dispatch DP collectives
+        "PreparedTieredRoutedExperts:dp_plan": 3,  # direct-pool NVFP4 decode, W4A8 decode, and prefill plans
     },
     "components.window_staging": {"PreparedWindowStaging": 1},
     "recipes.deepseek41.attention": {"PreparedCompressor": 1},
@@ -181,6 +208,14 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedGlmIndexer:self.expand_plan": 1,
     },
     "recipes.glm53.kda": {"PreparedGlmKDA:self.fused_plan": 1},
+    "recipes.glm54.indexer": {
+        "PreparedGlm54Indexer:self.key_plan": 1,
+        "PreparedGlm54Indexer:self.query_plan": 1,
+    },
+    "recipes.glm54.mla": {
+        "_declare_mrope_plan:plan": 1,
+        "PreparedGlm54MLA:self._absorb_key_plan": 1,
+    },
     "recipes.kimi3.kda": {"PreparedKDA:self.fused_plan": 1},
     "recipes.kimi3.routing": {
         "PreparedRouteGather": 2,  # forward and backward route-gather declarations
